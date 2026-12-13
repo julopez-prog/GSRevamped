@@ -163,6 +163,8 @@ async function page(pages, tokenChange = false) {
   assert(/function pressKey\(/.test(applyAutomation), 'Remove controls use the keyboard event fallback');
   assert(/enableBookmarkedRemove/.test(applyAutomation), 'disabled Remove controls are handled for bookmarked rows');
   assert(/const maxRemovals = 100/.test(applyAutomation), 'removal processing has a finite retry bound');
+  assert(/const ADD_PHASE_ENABLED = false/.test(applyAutomation), 'course addition stays paused during removal-only testing');
+  assert(/button\.bg-red-500/.test(applyAutomation), 'the inspected AMIS Remove button selector is used');
   assert(!/while\s*\(\s*true\s*\)/.test(applyAutomation), 'AMIS automation must not use an unbounded busy loop');
   assert(!/enlist(?:Button)?\.click\(/i.test(applyAutomation), 'planned courses must never be added using Enlist');
 

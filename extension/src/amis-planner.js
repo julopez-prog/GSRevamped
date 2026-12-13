@@ -8,6 +8,9 @@
   const APPLY_NOTICE_KEY = 'amisApplyNotice';
   const WAIT_MESSAGE = 'Please wait for the program to apply your schedule. Do not close or refresh.';
   const DONE_MESSAGE = 'New schedule application done.';
+  const REMOVAL_PAUSED_MESSAGE = 'Existing AMIS courses removed. Course addition is paused while removal is being tested.';
+  const ADD_PHASE_ENABLED = false;
+  const REMOVE_STEP_DELAY = 1200;
   const LAST_TAB_KEY = 'amisPlannerTab';
   const BASE = 'https://api-amis.uplb.edu.ph/api';
   const data = globalThis.GradeSimAmis;
@@ -365,11 +368,18 @@
   function enlistmentRows() {
     const scope = enlistmentContainer();
     if (!scope) return [];
+    const observedRows = [...(scope.querySelectorAll?.('div.grid.grid-cols-5,[class*="grid-cols-5"]') || [])]
+      .filter(row => row !== scope && visible(row) && (
+        row.querySelector?.('select')
+        || [...(row.querySelectorAll?.('button.bg-red-500') || [])].some(control => controlHasLabel(control, 'REMOVE'))
+        || [...(row.querySelectorAll?.(CONTROL_SELECTOR) || [])].some(control => controlHasLabel(control, 'REMOVE'))
+      ));
+    if (observedRows.length) return [...new Set(observedRows)];
     const actions = controlsIn(scope).filter(control =>
       controlHasLabel(control, 'REMOVE') || controlHasLabel(control, 'CANCEL') || controlHasLabel(control, 'ENLIST'));
     const rows = [];
     for (const control of actions) {
-      const explicit = control.closest?.('.active-enlistment,tr,[role="row"],.enlistment-row');
+      const explicit = control.closest?.('.active-enlistment,tr,[role="row"],.enlistment-row,.grid.grid-cols-5,[class*="grid-cols-5"]');
       if (explicit && explicit !== scope && looksLikeCourseEntry(explicit)
           && controlsIn(explicit).filter(item => controlHasLabel(item, 'REMOVE') || controlHasLabel(item, 'CANCEL')).length <= 1) {
         rows.push(explicit);
@@ -390,15 +400,39 @@
   }
 
   function enlistmentAction(label) {
+    if (label === 'REMOVE') {
+      const observed = [...(enlistmentContainer()?.querySelectorAll?.('button.bg-red-500') || [])]
+        .find(control => visible(control) && controlHasLabel(control, 'REMOVE'));
+      if (observed) return observed;
+    }
     const controls = controlsIn(enlistmentContainer()).filter(control => controlHasLabel(control, label));
     return controls.find(control => !isDisabledControl(control)) || controls[0] || null;
+  }
+
+  function removeControls(scope = enlistmentContainer()) {
+    if (!scope) return [];
+    const observed = [...(scope.querySelectorAll?.('button.bg-red-500') || [])]
+      .filter(control => visible(control) && controlHasLabel(control, 'REMOVE'));
+    const fallback = controlsIn(scope).filter(control => controlHasLabel(control, 'REMOVE'));
+    return [...new Set([...observed, ...fallback])];
   }
 
   function enlistmentIsEmpty() {
     const scope = enlistmentContainer();
     if (!scope) return false;
-    const hasRemove = controlsIn(scope).some(control => controlHasLabel(control, 'REMOVE') || controlHasLabel(control, 'CANCEL'));
-    return !hasRemove && enlistmentRows().length === 0;
+    const explicitEmpty = /\bNO ACTIVE ENLISTMENT\b/.test(normalizeText(scope.textContent));
+    const hasRemove = removeControls(scope).length > 0
+      || controlsIn(scope).some(control => controlHasLabel(control, 'CANCEL'));
+    return explicitEmpty && !hasRemove && enlistmentRows().length === 0;
+  }
+
+  function enlistmentStateReady() {
+    const scope = enlistmentContainer();
+    if (!scope) return false;
+    return enlistmentIsEmpty()
+      || enlistmentRows().length > 0
+      || controlsIn(scope).some(control => controlHasLabel(control, 'REMOVE')
+        || controlHasLabel(control, 'CANCEL') || controlHasLabel(control, 'ENLIST'));
   }
 
   function enlistmentHasCourse(course) {
@@ -481,18 +515,27 @@
   async function removeExistingCourses(state) {
     const maxRemovals = 100;
     for (let attempt = 0; attempt < maxRemovals; attempt++) {
-      if (enlistmentIsEmpty()) return;
+      if (enlistmentIsEmpty()) {
+        await pause(REMOVE_STEP_DELAY);
+        if (enlistmentIsEmpty()) return;
+      }
       const scope = enlistmentContainer();
       const rows = enlistmentRows();
-      const removalControls = controlsIn(scope).filter(control =>
-        controlHasLabel(control, 'REMOVE') || controlHasLabel(control, 'CANCEL'));
+      const removalControls = [...removeControls(scope), ...controlsIn(scope).filter(control => controlHasLabel(control, 'CANCEL'))];
       const row = rows.find(candidate => findRowButton(candidate, 'REMOVE') || findRowButton(candidate, 'CANCEL'))
         || (removalControls.length === 1 && /\bBOOKMARKED\b/.test(normalizeText(scope?.textContent)) ? scope : null);
       const remove = (row && (findRowButton(row, 'REMOVE') || findRowButton(row, 'CANCEL')))
         || enlistmentAction('REMOVE') || enlistmentAction('CANCEL');
       if (!remove) {
-        const disabled = controlsIn(scope).filter(control =>
-          controlHasLabel(control, 'REMOVE') && isDisabledControl(control)).length;
+        if (enlistmentIsEmpty()) {
+          await pause(REMOVE_STEP_DELAY);
+          if (enlistmentIsEmpty()) return;
+        }
+        const refreshed = await waitForStep(() => enlistmentIsEmpty()
+          || removeControls(enlistmentContainer()).length > 0, 5000);
+        if (enlistmentIsEmpty()) return;
+        if (refreshed) continue;
+        const disabled = removeControls(scope).filter(isDisabledControl).length;
         throw new Error(disabled
           ? `AMIS still has ${disabled} disabled Remove control(s); no bookmarked row could be safely identified.`
           : 'AMIS still has courses in Active Enlistment, but no Remove control was found in #active-enlistment.');
@@ -505,13 +548,14 @@
         }
       }
       const beforeRows = enlistmentRows();
-      const beforeControls = controlsIn(scope).filter(control =>
-        controlHasLabel(control, 'REMOVE') || controlHasLabel(control, 'CANCEL')).length;
+      const beforeControls = removeControls(scope).length
+        + controlsIn(scope).filter(control => controlHasLabel(control, 'CANCEL')).length;
       const identity = row ? enrollmentCourseIdentity(row) : '';
       const removed = () => {
         const currentRows = enlistmentRows();
-        const currentControls = controlsIn(enlistmentContainer()).filter(control =>
-          controlHasLabel(control, 'REMOVE') || controlHasLabel(control, 'CANCEL')).length;
+        const currentScope = enlistmentContainer();
+        const currentControls = removeControls(currentScope).length
+          + controlsIn(currentScope).filter(control => controlHasLabel(control, 'CANCEL')).length;
         return currentControls < beforeControls
           || (identity && !currentRows.some(candidate => enrollmentCourseIdentity(candidate) === identity))
           || currentRows.length < beforeRows.length;
@@ -531,27 +575,27 @@
           if (!enableBookmarkedRemove(currentRemove, currentRow)) break;
         }
         pressKey(currentRemove);
-        let moved = await waitForStep(() => actionConfirmationDialogs('remove').length > 0 || removed(), 700);
+        let moved = await waitForStep(() => actionConfirmationDialogs('remove').length > 0 || removed(), 1600);
         if (!moved) {
           try {
             await activateDomControl(currentRemove, () => actionConfirmationDialogs('remove').length > 0 || removed(), {
-              timeout: 7000,
+              timeout: 15000,
               description: 'AMIS to respond to Remove',
-              fallbackDelay: 900,
+              fallbackDelay: 2500,
               watch: currentRow || scope || currentRemove.parentElement,
             });
           } catch { /* Retry only after checking whether AMIS changed the course state. */ }
         }
         if (actionConfirmationDialogs('remove').length) await acceptAmisConfirmation('remove');
-        completed = await waitForStep(removed, 5000);
-        if (!completed) await pause(300);
+        completed = await waitForStep(removed, 10000);
+        if (!completed) await pause(REMOVE_STEP_DELAY);
       }
       if (!completed) {
         throw new Error(`AMIS did not remove the course after 3 verified attempts: ${normalizeText(row?.textContent || 'Remove control').slice(0, 60)}.`);
       }
       state.completedRemovals = (state.completedRemovals || 0) + 1;
       await setApplyState({ ...state, status: 'removing', updatedAt: Date.now() });
-      await pause(350);
+      await pause(REMOVE_STEP_DELAY);
     }
     throw new Error('AMIS did not finish removing courses after 100 verified attempts.');
   }
@@ -824,6 +868,25 @@
     showApplyNotice(message, true);
   }
 
+  async function finishRemovalPhase(state) {
+    applyRunning = false;
+    const finished = {
+      ...state,
+      active: false,
+      removalsComplete: true,
+      status: 'removal-complete-paused',
+      message: REMOVAL_PAUSED_MESSAGE,
+      updatedAt: Date.now(),
+    };
+    applyState = finished;
+    await chrome.storage.local.set({
+      [APPLY_STORAGE_KEY]: finished,
+      [APPLY_NOTICE_KEY]: { message: REMOVAL_PAUSED_MESSAGE, error: false, at: Date.now() },
+    });
+    showApplyOverlay(false);
+    showApplyNotice(REMOVAL_PAUSED_MESSAGE);
+  }
+
   async function startApplySchedule(rawState) {
     if (applyRunning) return { ok: false, error: 'Schedule application is already running.' };
     const courses = normalizePlannedCourses(rawState?.courses);
@@ -855,6 +918,7 @@
     showApplyOverlay(true, WAIT_MESSAGE);
     try {
       await waitUntil(() => hasEnrollmentSection() &&
+        enlistmentStateReady() &&
         document.querySelector?.('button') &&
         document.body?.textContent?.includes('Search Class'), {
         timeout: 90000, description: 'the AMIS enrollment controls',
@@ -865,10 +929,12 @@
         await setApplyState({ ...latest, status: 'removing', updatedAt: Date.now() });
         await removeExistingCourses(latest);
         latest.removalsComplete = true;
-        latest.pendingCourses = normalizePlannedCourses(latest.courses);
-        latest.status = 'adding';
-        await setApplyState({ ...latest, pendingCourses: latest.pendingCourses.map(course => ({ ...course, sections: [...course.sections] })), updatedAt: Date.now() });
       }
+      if (!ADD_PHASE_ENABLED) {
+        await finishRemovalPhase(latest);
+        return;
+      }
+      latest.pendingCourses ||= normalizePlannedCourses(latest.courses);
       await addPlannedCourses(latest);
       await completeApplySchedule(latest);
     } catch (error) {

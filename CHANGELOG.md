@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.4.5 (2026-12-13)
+
+- Target the inspected AMIS grid rows and red Remove buttons directly, with slower verified removal steps and Add still paused.
+
+## 2.4.4 (2026-12-13)
+
+- Use the inspected `#active-enlistment` red Remove buttons with slower verified retries; keep course addition paused.
+
+## 2.4.3 (2026-12-13)
+
+- Pause after verified AMIS course removal; keep the Add phase disabled while removal reliability is tested.
+
 ## 2.4.2 (2026-12-13)
 
 - Retry and verify disabled bookmarked-course removals, resolve row-level green Add controls, and avoid rejecting schedules when AMIS time metadata is incomplete.
