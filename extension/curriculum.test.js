@@ -28,13 +28,17 @@ const completed = [
 assert.strictEqual(countCompletedGE(completed), 2);
 
 const bscsSlots = genericRequirementCourses(UPLB_PROGRAMS.BSCS);
-assert.strictEqual(bscsSlots.filter(c => c.genericRequirement === 'ge').length, 9);
+assert.strictEqual(bscsSlots.filter(c => c.genericRequirement === 'ge').length, 3);
+assert.deepStrictEqual(
+  UPLB_PROGRAMS.BSCS.majorCourses.filter(c => ['ETHICS 1', 'STS 1', 'ARTS 1', 'KAS 1', 'PI 10', 'COMM 10'].includes(c.code)).map(c => c.code),
+  ['ETHICS 1', 'STS 1', 'ARTS 1', 'KAS 1', 'PI 10', 'COMM 10']
+);
 assert.strictEqual(bscsSlots.filter(c => c.genericRequirement === 'hk').length, 4);
 assert.strictEqual(bscsSlots.filter(c => c.genericRequirement === 'nstp').length, 2);
 
 const doneSlots = getCompletedRequirementSlotCodes(completed, UPLB_PROGRAMS.BSCS);
-assert.strictEqual(doneSlots.has('GE 1'), true);
-assert.strictEqual(doneSlots.has('GE 2'), true);
+assert.strictEqual(doneSlots.has('GE 1'), false);
+assert.strictEqual(doneSlots.has('GE 2'), false);
 assert.strictEqual(doneSlots.has('GE 3'), false);
 assert.strictEqual(doneSlots.has('HK 11'), true);
 assert.strictEqual(doneSlots.has('HK 2'), false);
