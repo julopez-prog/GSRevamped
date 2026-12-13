@@ -1,5 +1,58 @@
 # Changelog
 
+## 2.7.1 (2026-12-13)
+
+- Remove the startup lag: the enrollment readiness check no longer serializes the whole page body, and the enrollment-section probe checks the id before the full text scan.
+- Poll removal with a cheap Remove/Cancel counter instead of the full emptiness check, and run the authoritative blank check once the rows are gone.
+- Remove the fixed 2.5 s stall when a row has no visible Remove control, and click every Remove without pausing between clicks.
+- Accept a Remove confirmation as soon as it appears, with no leading delay.
+- Keep every check: the Add phase still refuses to start unless `enlistmentIsEmpty()` passes.
+
+## 2.7.0 (2026-12-13)
+
+- Add a broad-search burst: clear the filter, list every planned class in one request, then fire all matching Adds back to back and confirm them together.
+- Fire the Add click without waiting for the response, and verify the previous course only before the next Add; retry through the full ladder only when the click never landed.
+- Remove existing courses in one burst pass instead of one round trip per row, with the verified sequential loop kept as the fallback.
+- Cache result-row lookups and throttle the "no data" scan, so polling no longer rescans the page every 25 ms.
+- Keep the blank-enlistment gate, the Add-only rule, and Bookmarked verification unchanged.
+
+## 2.6.0 (2026-12-13)
+
+- Cut every fixed sleep in the apply run (removal pacing 1200 → 120 ms, add pacing 900 → 80 ms) and rely on DOM-change polling at 50 ms.
+- Keep accepting AMIS confirmation dialogs while polling so short timeouts stay reliable.
+- Pipeline the Add phase: the next course is searched while the previous Add settles, and its Bookmarked confirmation is awaited before the next Add is fired.
+- Rewind to the first unconfirmed course when resuming, so a pipelined run never skips a subject.
+
+## 2.5.1 (2026-12-13)
+
+- Detect the search result Add control through three passes: green markup, Add labels, and an XPath text scan, including green `<div>` buttons and labels with screen-reader text.
+- Stop skipping valid Add controls that sit inside a broad `#active-enlistment` wrapper, and log detection diagnostics when no row matches.
+
+## 2.5.0 (2026-12-13)
+
+- Rebuild the Add phase as a fallback ladder: verified field filling, Apply Filter retries, scored row discovery, click/pointer/keyboard/form activation, and Bookmarked union verification.
+- Document every DOM method used to add a planned course in `extension/docs/amis-add-dom-methods.md`.
+
+## 2.4.10 (2026-12-13)
+
+- Recheck Active Enlistment after each section search before activating that row's green Add control.
+
+## 2.4.9 (2026-12-13)
+
+- Restrict planner addition actions to the exact green Add control and advance only after Bookmarked verification.
+
+## 2.4.8 (2026-12-13)
+
+- Restrict Add confirmation detection to actual dialogs so result-row Add links are clicked and verified.
+
+## 2.4.7 (2026-12-13)
+
+- Trigger section-specific green Add controls with the same keyboard, scripted-click, retry, and Bookmarked verification pattern as removal.
+
+## 2.4.6 (2026-12-13)
+
+- Resume planner courses by index after verified removal, adding each section via Search and Add until Bookmarked.
+
 ## 2.4.5 (2026-12-13)
 
 - Target the inspected AMIS grid rows and red Remove buttons directly, with slower verified removal steps and Add still paused.

@@ -32,6 +32,7 @@ function sanitizeApplyPayload(payload) {
   return {
     courses,
     pendingCourses: courses.map(course => ({ ...course, sections: [...course.sections] })),
+    addIndex: 0,
     removalsComplete: false,
     term: Number.isSafeInteger(Number(payload.term)) ? Number(payload.term) : null,
     active: true,

@@ -163,7 +163,29 @@ async function page(pages, tokenChange = false) {
   assert(/function pressKey\(/.test(applyAutomation), 'Remove controls use the keyboard event fallback');
   assert(/enableBookmarkedRemove/.test(applyAutomation), 'disabled Remove controls are handled for bookmarked rows');
   assert(/const maxRemovals = 100/.test(applyAutomation), 'removal processing has a finite retry bound');
-  assert(/const ADD_PHASE_ENABLED = false/.test(applyAutomation), 'course addition stays paused during removal-only testing');
+  assert(/const ADD_PHASE_ENABLED = true/.test(applyAutomation), 'the verified indexed Add phase is enabled after removal');
+  assert(/while \(i < plannerCourses\.length\)/.test(applyAutomation), 'course addition advances through the planner list by index');
+  assert(/function activateAddControl\(/.test(applyAutomation), 'Add controls are activated through a fallback ladder');
+  assert(/function fireAddRequest\(/.test(applyAutomation), 'Add is clicked without blocking on the response');
+  assert(/function burstAddCourses\(/.test(applyAutomation), 'one broad search fires the planned Adds together');
+  assert(/function burstRemoveCourses\(/.test(applyAutomation), 'existing courses are removed in one burst');
+  assert(/function removalWorkload\(/.test(applyAutomation), 'removal polling uses a cheap counter');
+  assert(/function waitForEnlistmentClear\(/.test(applyAutomation), 'removal waits for the table to clear');
+  assert(/if \(removalWorkload\(\) > 0\) return false/.test(applyAutomation), 'emptiness still rejects a live Remove');
+  assert(/AMIS Active Enlistment is not blank yet/.test(applyAutomation), 'addition still refuses to start on a non-blank enlistment');
+  assert(/function addCandidates\(/.test(applyAutomation), 'result rows are scanned once and matched per course');
+  assert(/BURST_ADD_ENABLED = true/.test(applyAutomation), 'the broad-search Add path is enabled');
+  for (const rung of ['prototype-click', 'pointer-sequence', 'enter-key', 'space-key', 'form-submit']) {
+    assert(applyAutomation.includes(`['${rung}'`), `the Add ladder keeps the ${rung} fallback`);
+  }
+  assert(/function fillSearchFields\(/.test(applyAutomation), 'Course Code and Section fields are filled and verified');
+  assert(/function runFilterSearch\(/.test(applyAutomation), 'Apply Filter is triggered with a results wait');
+  assert(/function observedAddControls\(/.test(applyAutomation), 'green Add controls are discovered by selector');
+  assert(/function labelledAddControls\(/.test(applyAutomation), 'Add controls are discovered by label');
+  assert(/function textAddControls\(/.test(applyAutomation), 'Add controls are discovered by exact text via XPath');
+  assert(!/const ADD_LABEL_BLOCK = .*ENLIST/.test(applyAutomation), 'Add labels are not rejected for mentioning Enlist');
+  assert(/function enlistmentHasBookmarkedCourse\(/.test(applyAutomation), 'Bookmarked verification reads Active Enlistment rows');
+  assert(/targets\.every\(section => rows\.some/.test(applyAutomation), 'Bookmarked verification unions lecture and lab rows');
   assert(/button\.bg-red-500/.test(applyAutomation), 'the inspected AMIS Remove button selector is used');
   assert(!/while\s*\(\s*true\s*\)/.test(applyAutomation), 'AMIS automation must not use an unbounded busy loop');
   assert(!/enlist(?:Button)?\.click\(/i.test(applyAutomation), 'planned courses must never be added using Enlist');

@@ -9,8 +9,13 @@
   const WAIT_MESSAGE = 'Please wait for the program to apply your schedule. Do not close or refresh.';
   const DONE_MESSAGE = 'New schedule application done.';
   const REMOVAL_PAUSED_MESSAGE = 'Existing AMIS courses removed. Course addition is paused while removal is being tested.';
-  const ADD_PHASE_ENABLED = false;
-  const REMOVE_STEP_DELAY = 1200;
+  const ADD_PHASE_ENABLED = true;
+  const REMOVE_STEP_DELAY = 20;
+  const ADD_STEP_DELAY = 40;
+  const BOOKMARK_WINDOW = 4000;
+  const FAST_POLL = 25;
+  const SEARCH_RETRY_WINDOW = 2200;
+  const BURST_ADD_ENABLED = true;
   const LAST_TAB_KEY = 'amisPlannerTab';
   const BASE = 'https://api-amis.uplb.edu.ph/api';
   const data = globalThis.GradeSimAmis;
@@ -30,7 +35,7 @@
       await chrome.storage.local.remove('amisInstructors');
       throw new Error('Log in to AMIS, then try again.');
     }
-    if (!response.ok) throw new Error('AMIS couldn’t load the classes. Try again.');
+    if (!response.ok) throw new Error('AMIS couldnâ€™t load the classes. Try again.');
     return response.json();
   }
 
@@ -225,7 +230,7 @@
     root.append(notice);
   }
 
-  function waitUntil(check, { timeout = 30000, interval = 250, description = 'AMIS page' } = {}) {
+  function waitUntil(check, { timeout = 30000, interval = FAST_POLL, description = 'AMIS page' } = {}) {
     return new Promise((resolve, reject) => {
       let observer = null;
       let pollTimer = null;
@@ -309,7 +314,7 @@
         observer?.disconnect();
         return true;
       }
-      await pause(100);
+      await pause(FAST_POLL);
     }
     const mayFallback = !observedMutation && clickDuration < 120
       && control.isConnected !== false && !control.disabled
@@ -413,17 +418,43 @@
     if (!scope) return [];
     const observed = [...(scope.querySelectorAll?.('button.bg-red-500') || [])]
       .filter(control => visible(control) && controlHasLabel(control, 'REMOVE'));
+    if (observed.length) return observed;
     const fallback = controlsIn(scope).filter(control => controlHasLabel(control, 'REMOVE'));
-    return [...new Set([...observed, ...fallback])];
+    return [...new Set(fallback)];
+  }
+
+  // Cheap "is there still a Remove/Cancel to press" counter. It skips
+  // getComputedStyle and the full text scan so polling it every frame is safe;
+  // the authoritative emptiness gate below still runs the full check.
+  function removalWorkload() {
+    const scope = enlistmentContainer();
+    if (!scope) return 0;
+    const red = scope.querySelectorAll?.('button.bg-red-500')?.length || 0;
+    if (red) return red;
+    return [...(scope.querySelectorAll?.(CONTROL_SELECTOR) || [])]
+      .filter(control => controlHasLabel(control, 'REMOVE') || controlHasLabel(control, 'CANCEL')).length;
   }
 
   function enlistmentIsEmpty() {
     const scope = enlistmentContainer();
     if (!scope) return false;
-    const explicitEmpty = /\bNO ACTIVE ENLISTMENT\b/.test(normalizeText(scope.textContent));
-    const hasRemove = removeControls(scope).length > 0
-      || controlsIn(scope).some(control => controlHasLabel(control, 'CANCEL'));
-    return explicitEmpty && !hasRemove && enlistmentRows().length === 0;
+    // Cheap rejection first: a live Remove means there is still a course.
+    if (removalWorkload() > 0) return false;
+    if (enlistmentRows().length > 0) return false;
+    return /\bNO ACTIVE ENLISTMENT\b/.test(normalizeText(scope.textContent));
+  }
+
+  // Poll the cheap counter, then confirm with the full gate only once the rows
+  // are gone. Accepts a Remove confirmation whenever AMIS shows one.
+  async function waitForEnlistmentClear(timeout) {
+    const started = Date.now();
+    while (Date.now() - started < timeout) {
+      if (actionConfirmationDialogs('remove').length) await acceptAmisConfirmation('remove');
+      if (removalWorkload() === 0 && enlistmentIsEmpty()) return true;
+      await pause(FAST_POLL);
+    }
+    if (actionConfirmationDialogs('remove').length) await acceptAmisConfirmation('remove');
+    return enlistmentIsEmpty();
   }
 
   function enlistmentStateReady() {
@@ -435,12 +466,56 @@
         || controlHasLabel(control, 'CANCEL') || controlHasLabel(control, 'ENLIST'));
   }
 
+  function plannedSections(course) {
+    return [...new Set([course?.lectureSection, course?.childSection, ...(course?.sections || [])].filter(Boolean))];
+  }
+
+  function enlistmentRowsFor(course) {
+    return enlistmentRows().filter(row => containsWholeValue(enrollmentRowText(row), course.courseCode));
+  }
+
   function enlistmentHasCourse(course) {
-    return enlistmentRows().some(row => rowMatchesCourse(row, course));
+    const rows = enlistmentRowsFor(course);
+    if (!rows.length) return false;
+    const targets = plannedSections(course);
+    if (!targets.length) return true;
+    return targets.some(section => rows.some(row => containsWholeSection(enrollmentRowText(row), section)));
+  }
+
+  // AMIS can render a lecture and its lab as two rows, so a course counts as
+  // bookmarked when every planned section is bookmarked in some row.
+  function enlistmentHasBookmarkedCourse(course) {
+    const rows = enlistmentRowsFor(course)
+      .filter(row => /\bBOOKMARKED\b/.test(normalizeText(enrollmentRowText(row))));
+    if (!rows.length) return false;
+    const targets = plannedSections(course);
+    if (!targets.length) return true;
+    return targets.every(section => rows.some(row => containsWholeSection(enrollmentRowText(row), section)));
+  }
+
+  // Snapshot of which planned sections are still missing from Active Enlistment.
+  function enlistmentCourseState(course) {
+    const rows = enlistmentRowsFor(course);
+    const bookmarked = rows.filter(row => /\bBOOKMARKED\b/.test(normalizeText(enrollmentRowText(row))));
+    const targets = plannedSections(course);
+    const missing = targets.filter(section =>
+      !bookmarked.some(row => containsWholeSection(enrollmentRowText(row), section)));
+    const allPresent = targets.length > 0
+      && targets.every(section => rows.some(row => containsWholeSection(enrollmentRowText(row), section)));
+    return { rows, bookmarked, targets, missing, allPresent };
+  }
+
+  function enlistmentContainsOnlyCourses(courses) {
+    const rows = enlistmentRows();
+    return rows.every(row => (courses || []).some(course => rowMatchesCourse(row, course)
+      && /\bBOOKMARKED\b/.test(normalizeText(row.textContent))));
   }
 
   function hasEnrollmentSection() {
-    return Boolean(findExactText('ACTIVE ENLISTMENT') || document.querySelector?.('#active-enlistment, #active-enlistments'));
+    // Check the id first: the text scan walks the whole document and this is
+    // called from the readiness poll.
+    if (document.querySelector?.('#active-enlistment, #active-enlistments')) return true;
+    return Boolean(findExactText('ACTIVE ENLISTMENT'));
   }
 
   function findRowButton(row, label) {
@@ -448,7 +523,7 @@
   }
 
   function actionConfirmationDialogs(action) {
-    const dialogs = [...(document.querySelectorAll?.('dialog[open],[role="dialog"],[aria-modal="true"],.modal.show,div') || [])]
+    const dialogs = [...(document.querySelectorAll?.('dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"],.modal.show,.modal.in') || [])]
       .filter(dialog => visible(dialog) && !dialog.hasAttribute?.('data-gradesim-apply-overlay'));
     return dialogs.filter(dialog => {
       const text = buttonText(dialog);
@@ -460,7 +535,6 @@
   }
 
   async function acceptAmisConfirmation(action) {
-    await pause(150);
     for (const dialog of actionConfirmationDialogs(action)) {
       const accepted = [...(dialog.querySelectorAll?.(CONTROL_SELECTOR) || [])]
         .find(control => {
@@ -472,7 +546,7 @@
         });
       if (!accepted) continue;
       accepted.click();
-      await pause(150);
+      await pause(20);
     }
   }
 
@@ -491,13 +565,33 @@
     }
   }
 
-  async function waitForStep(check, timeout = 1000, interval = 100) {
+  async function waitForStep(check, timeout = 1000, interval = FAST_POLL) {
     const started = Date.now();
     while (Date.now() - started < timeout) {
       try { if (check()) return true; } catch { /* Wait for the DOM to settle. */ }
       await pause(interval);
     }
     return false;
+  }
+
+  // Poll a state change and keep accepting AMIS's confirmation dialog while it
+  // is on screen, so tight timeouts still work on slower responses.
+  async function waitForAction(check, action, timeout = 6000, interval = FAST_POLL) {
+    const started = Date.now();
+    let lastDialog = null;
+    while (Date.now() - started < timeout) {
+      let satisfied = false;
+      try { satisfied = Boolean(check()); } catch { /* Keep polling. */ }
+      if (satisfied) return true;
+      const dialogs = actionConfirmationDialogs(action);
+      // Accept each confirmation once; a re-render creates a new dialog node.
+      if (dialogs.length && dialogs[0] !== lastDialog) {
+        lastDialog = dialogs[0];
+        await acceptAmisConfirmation(action);
+      }
+      await pause(interval);
+    }
+    try { return Boolean(check()); } catch { return false; }
   }
 
   function enableBookmarkedRemove(control, row) {
@@ -512,13 +606,54 @@
     return !isDisabledControl(control);
   }
 
+  // Remove every current row in one pass. The clicks are issued together and
+  // the clear-wait is cheap, so an existing schedule costs about one round trip
+  // instead of one per row. Anything left behind falls back to the verified
+  // sequential loop, and `enlistmentIsEmpty()` still gates the Add phase.
+  async function burstRemoveCourses(state) {
+    const started = Date.now();
+    const pressed = new Set();
+    let clicked = 0;
+    for (let round = 0; round < 3; round++) {
+      const targets = enlistmentRows()
+        .map(row => ({ row, control: findRowButton(row, 'REMOVE') || findRowButton(row, 'CANCEL') }))
+        .filter(item => item.control);
+      if (!targets.length) break;
+      for (const { row, control } of targets) {
+        if (!control.isConnected) continue;
+        // Never send a second Remove for a row that is already being removed.
+        const key = enrollmentCourseIdentity(row) || row;
+        if (pressed.has(key)) continue;
+        if (isDisabledControl(control) && !enableBookmarkedRemove(control, row)) continue;
+        pressed.add(key);
+        try { control.click(); clicked++; } catch { /* The sequential loop retries this row. */ }
+      }
+      if (actionConfirmationDialogs('remove').length) await acceptAmisConfirmation('remove');
+      if (await waitForEnlistmentClear(round ? 1200 : 2000)) {
+        if (!clicked) return false;
+        state.completedRemovals = (state.completedRemovals || 0) + clicked;
+        await setApplyState({ ...state, status: 'removing', updatedAt: Date.now() });
+        try { console.info(`[GradeSim] Removed ${clicked} row(s) in ${Date.now() - started} ms.`); } catch { /* Logging is optional. */ }
+        return true;
+      }
+      // No Remove left to press but the panel text has not flipped yet.
+      if (!enlistmentRows().some(row => findRowButton(row, 'REMOVE') || findRowButton(row, 'CANCEL'))) break;
+    }
+    // The table cleared while we were polling: report it instead of falling back.
+    if (clicked && await waitForEnlistmentClear(600)) {
+      state.completedRemovals = (state.completedRemovals || 0) + clicked;
+      await setApplyState({ ...state, status: 'removing', updatedAt: Date.now() });
+      try { console.info(`[GradeSim] Removed ${clicked} row(s) in ${Date.now() - started} ms.`); } catch { /* Logging is optional. */ }
+      return true;
+    }
+    return false;
+  }
+
   async function removeExistingCourses(state) {
+    if (await burstRemoveCourses(state)) return;
     const maxRemovals = 100;
     for (let attempt = 0; attempt < maxRemovals; attempt++) {
-      if (enlistmentIsEmpty()) {
-        await pause(REMOVE_STEP_DELAY);
-        if (enlistmentIsEmpty()) return;
-      }
+      if (enlistmentIsEmpty()) return;
       const scope = enlistmentContainer();
       const rows = enlistmentRows();
       const removalControls = [...removeControls(scope), ...controlsIn(scope).filter(control => controlHasLabel(control, 'CANCEL'))];
@@ -527,12 +662,9 @@
       const remove = (row && (findRowButton(row, 'REMOVE') || findRowButton(row, 'CANCEL')))
         || enlistmentAction('REMOVE') || enlistmentAction('CANCEL');
       if (!remove) {
-        if (enlistmentIsEmpty()) {
-          await pause(REMOVE_STEP_DELAY);
-          if (enlistmentIsEmpty()) return;
-        }
-        const refreshed = await waitForStep(() => enlistmentIsEmpty()
-          || removeControls(enlistmentContainer()).length > 0, 5000);
+        if (enlistmentIsEmpty()) return;
+        // Cheap wait: either the table clears or another Remove becomes usable.
+        const refreshed = await waitForStep(() => enlistmentIsEmpty() || removalWorkload() > 0, 1200);
         if (enlistmentIsEmpty()) return;
         if (refreshed) continue;
         const disabled = removeControls(scope).filter(isDisabledControl).length;
@@ -541,7 +673,7 @@
           : 'AMIS still has courses in Active Enlistment, but no Remove control was found in #active-enlistment.');
       }
       if (isDisabledControl(remove)) {
-        await waitForStep(() => !isDisabledControl(remove) || remove.isConnected === false, 1200);
+        await waitForStep(() => !isDisabledControl(remove) || remove.isConnected === false, 600);
         if (remove.isConnected === false) continue;
         if (isDisabledControl(remove) && !enableBookmarkedRemove(remove, row)) {
           throw new Error('AMIS has a disabled Remove control that is not a safely identified bookmarked course.');
@@ -570,25 +702,28 @@
           || enlistmentAction('REMOVE') || enlistmentAction('CANCEL');
         if (!currentRemove) break;
         if (isDisabledControl(currentRemove)) {
-          await waitForStep(() => !isDisabledControl(currentRemove) || currentRemove.isConnected === false, 800);
+          await waitForStep(() => !isDisabledControl(currentRemove) || currentRemove.isConnected === false, 400);
           if (currentRemove.isConnected === false) continue;
           if (!enableBookmarkedRemove(currentRemove, currentRow)) break;
         }
-        pressKey(currentRemove);
-        let moved = await waitForStep(() => actionConfirmationDialogs('remove').length > 0 || removed(), 1600);
+        // Click first (the sequence AMIS actually listens to); the keyboard is
+        // only a fallback, so a working click never pays for the gamble.
+        let moved = false;
+        try {
+          moved = await activateDomControl(currentRemove, () => actionConfirmationDialogs('remove').length > 0 || removed(), {
+            timeout: 4000,
+            description: 'AMIS to respond to Remove',
+            fallbackDelay: 120,
+            watch: currentRow || scope || currentRemove.parentElement,
+          });
+        } catch { /* Retry only after checking whether AMIS changed the course state. */ }
         if (!moved) {
-          try {
-            await activateDomControl(currentRemove, () => actionConfirmationDialogs('remove').length > 0 || removed(), {
-              timeout: 15000,
-              description: 'AMIS to respond to Remove',
-              fallbackDelay: 2500,
-              watch: currentRow || scope || currentRemove.parentElement,
-            });
-          } catch { /* Retry only after checking whether AMIS changed the course state. */ }
+          pressKey(currentRemove);
+          await waitForAction(() => actionConfirmationDialogs('remove').length > 0 || removed(), 'remove', 900);
         }
         if (actionConfirmationDialogs('remove').length) await acceptAmisConfirmation('remove');
-        completed = await waitForStep(removed, 10000);
-        if (!completed) await pause(REMOVE_STEP_DELAY);
+        completed = await waitForAction(removed, 'remove', 5000);
+        if (!completed) await pause(50);
       }
       if (!completed) {
         throw new Error(`AMIS did not remove the course after 3 verified attempts: ${normalizeText(row?.textContent || 'Remove control').slice(0, 60)}.`);
@@ -601,16 +736,67 @@
   }
 
   function filterPanel() {
-    const dialog = [...(document.querySelectorAll?.('[role="dialog"][aria-modal="true"],dialog[open]') || [])]
-      .find(node => visible(node) && /\bFILTER\b/.test(buttonText(node))
-        && controlsIn(node).some(control => buttonText(control).includes('APPLY FILTER')));
-    if (dialog) return dialog;
-    const apply = controlsIn(document).find(control => buttonText(control).includes('APPLY FILTER'));
+    const containers = [...(document.querySelectorAll?.(
+      '[role="dialog"][aria-modal="true"],dialog[open],[role="dialog"],.modal,.modal-dialog',
+    ) || [])];
+    const withApply = containers
+      .filter(node => visible(node)
+        && controlsIn(node).some(control => /^APPLY FILTER\b/.test(buttonText(control))))
+      .sort((a, b) => (a.textContent?.length || 0) - (b.textContent?.length || 0));
+    if (withApply.length) return withApply[0];
+    const apply = controlsIn(document).find(control => /^APPLY FILTER\b/.test(buttonText(control)));
     if (!apply) return null;
     let node = apply.parentElement;
-    for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
+    let best = null;
+    for (let depth = 0; node && depth < 12; depth++, node = node.parentElement) {
       const text = normalizeText(node.textContent);
-      if (text.includes('COURSE CODE') && /\bSECTION\b/.test(text) && !text.includes('SEARCH CLASS')) return node;
+      if (text.includes('COURSE CODE') || /\bSECTION\b/.test(text)) {
+        best = node;
+        if (text.length < 800) return node;
+      }
+    }
+    return best;
+  }
+
+  // Resolve a caption such as "Course Code" to its real field across label,
+  // aria, name, id, formcontrolname, and wrapper layouts.
+  function inputForCaption(panel, caption) {
+    const scopes = [panel, document].filter(Boolean);
+    const captionText = normalizeText(caption);
+    const captionKey = captionText.replace(/\s+/g, '');
+    const fieldsIn = scope => [...(scope.querySelectorAll?.('input,textarea,select') || [])]
+      .filter(field => field && visible(field)
+        && !/^(hidden|button|submit|reset|checkbox|radio)$/i.test(field.type || ''));
+
+    for (const scope of scopes) {
+      const labels = [...(scope.querySelectorAll?.('label,span,div,p,strong,th,legend') || [])]
+        .filter(el => visible(el) && buttonText(el).replace(/\s*\*$/, '') === captionText)
+        .sort((a, b) => (a.textContent?.length || 0) - (b.textContent?.length || 0));
+      for (const label of labels) {
+        const id = label.getAttribute?.('for') || label.getAttribute?.('htmlFor');
+        const byFor = id ? (document.getElementById?.(id) || document.querySelector?.(`[id="${String(id).replace(/"/g, '\\"')}"]`)) : null;
+        if (byFor && visible(byFor)) return byFor;
+        const nested = label.querySelector?.('input,textarea,select');
+        if (nested && visible(nested)) return nested;
+        let sibling = label.nextElementSibling;
+        for (let i = 0; sibling && i < 3; i++, sibling = sibling.nextElementSibling) {
+          if (sibling.matches?.('input,textarea,select') && visible(sibling)) return sibling;
+          const inside = sibling.querySelector?.('input,textarea,select');
+          if (inside && visible(inside)) return inside;
+        }
+        const wrapper = label.closest?.('div,td,li,tr');
+        const nearby = fieldsIn(wrapper?.parentElement || wrapper || scope)[0];
+        if (nearby) return nearby;
+      }
+      const byAttribute = fieldsIn(scope).find(field => {
+        const haystack = normalizeText([
+          field.getAttribute?.('placeholder'), field.getAttribute?.('aria-label'),
+          field.getAttribute?.('name'), field.getAttribute?.('id'),
+          field.getAttribute?.('formcontrolname'), field.getAttribute?.('data-placeholder'),
+        ].join(' ')).replace(/\s+/g, '');
+        return haystack.includes(captionKey);
+      });
+      if (byAttribute) return byAttribute;
     }
     return null;
   }
@@ -622,107 +808,451 @@
     let sibling = label?.nextElementSibling;
     let siblingInput = null;
     for (let i = 0; sibling && i < 3 && !siblingInput; i++, sibling = sibling.nextElementSibling) {
-      siblingInput = sibling.matches?.('input,textarea') ? sibling : sibling.querySelector?.('input,textarea');
+      siblingInput = sibling.matches?.('input,textarea,select') ? sibling : sibling.querySelector?.('input,textarea,select');
     }
-    const fromLabel = label?.querySelector?.('input,textarea') || siblingInput;
+    const fromLabel = label?.querySelector?.('input,textarea,select') || siblingInput;
     if (fromLabel && visible(fromLabel)) return fromLabel;
-    return [...(panel.querySelectorAll?.('input') || [])].find(input => visible(input) && normalizeText([
+    return [...(panel.querySelectorAll?.('input,textarea,select') || [])].find(input => visible(input) && normalizeText([
       input.getAttribute?.('placeholder'), input.getAttribute?.('aria-label'), input.getAttribute?.('name'),
+      input.getAttribute?.('formcontrolname'), input.getAttribute?.('id'),
     ].join(' ')).includes(caption)) || null;
   }
 
   function searchInputs() {
-    const panel = filterPanel();
-    const inputs = [...(panel?.querySelectorAll?.('input') || [])].filter(visible);
-    const courseInput = panel && (inputForCaption(panel, 'COURSE CODE') || inputs[0]);
-    const sectionInput = panel && (inputForCaption(panel, 'SECTION') || inputs.find(input => input !== courseInput));
+    const panel = filterPanel() || document;
+    const fields = [...(panel.querySelectorAll?.('input,textarea,select') || [])]
+      .filter(field => visible(field) && !/^(hidden|button|submit|reset|checkbox|radio)$/i.test(field.type || ''));
+    const courseInput = inputForCaption(panel, 'COURSE CODE') || fields[0] || null;
+    let sectionInput = inputForCaption(panel, 'SECTION');
+    if (sectionInput === courseInput) sectionInput = null;
+    if (!sectionInput) {
+      const index = fields.indexOf(courseInput);
+      sectionInput = fields[index + 1] || fields.find(field => field !== courseInput) || null;
+    }
     return { courseInput, sectionInput };
   }
 
   async function ensureSearchPanelOpen() {
     if (filterPanel()) return;
-    const openSearch = controlsIn(document)
-      .find(button => /^(OPEN )?(FILTER|FILTER\/SEARCH|SEARCH FILTERS?)$/.test(buttonText(button)));
+    const candidates = controlsIn(document).filter(control =>
+      /\b(FILTER|SEARCH)\b/.test(buttonText(control))
+      && !/APPLY FILTER|SEARCH CLASS|CLEAR|RESET|FILTER RESULTS/.test(buttonText(control)));
+    const openSearch = candidates.find(control => /FILTER\/SEARCH|OPEN FILTER/.test(buttonText(control)))
+      || candidates.find(control => buttonText(control).startsWith('FILTER'))
+      || candidates.find(control => buttonText(control).startsWith('SEARCH'))
+      || candidates[0];
     if (!openSearch) throw new Error('Could not locate AMIS Open Filter/Search.');
     await activateDomControl(openSearch, () => Boolean(filterPanel()), {
       timeout: 10000, description: 'the AMIS course filter dialog',
     });
   }
 
-  function setTextInput(input, value) {
-    if (!input) return;
-    const next = String(value);
+  function setNativeValue(field, value) {
+    const next = String(value ?? '');
     const setter = Object.getOwnPropertyDescriptor(globalThis.HTMLInputElement?.prototype || {}, 'value')?.set;
-    const write = text => {
-      if (setter) setter.call(input, text);
-      else input.value = text;
+    try {
+      if (setter) setter.call(field, next);
+      else field.value = next;
+    } catch { field.value = next; }
+  }
+
+  function setTextInput(input, value) {
+    if (!input) return false;
+    const next = String(value ?? '');
+    const emit = type => {
+      try {
+        if (type === 'input' && globalThis.InputEvent) {
+          input.dispatchEvent(new InputEvent(type, { bubbles: true, inputType: 'insertText', data: next }));
+        } else {
+          input.dispatchEvent(new Event(type, { bubbles: true }));
+        }
+      } catch { /* Older engines: the native setter above still updates the field. */ }
     };
-    input.focus?.();
-    try { write(''); } catch { input.value = ''; }
-    const emit = (inputType, data) => {
-      const Type = globalThis.InputEvent || Event;
-      const init = { bubbles: true };
-      if (globalThis.InputEvent) {
-        init.inputType = inputType;
-        init.data = data;
+    try { input.focus?.(); } catch { /* Detached input. */ }
+    setNativeValue(input, '');
+    emit('input');
+    setNativeValue(input, next);
+    if (String(input.value ?? '') !== next && typeof input.setRangeText === 'function') {
+      try { input.setRangeText(next, 0, String(input.value ?? '').length, 'end'); } catch { /* Keep the setter value. */ }
+    }
+    if (String(input.value ?? '') !== next) setNativeValue(input, next);
+    emit('input');
+    emit('change');
+    return normalizeText(input.value) === normalizeText(next);
+  }
+
+  function setSelectValue(select, value) {
+    const wanted = normalizeText(value);
+    const options = [...(select.options || [])];
+    const option = options.find(item => normalizeText(item.textContent) === wanted
+        || normalizeText(item.value) === wanted)
+      || options.find(item => normalizeText(item.textContent).includes(wanted));
+    if (!option) return false;
+    select.value = option.value;
+    try {
+      select.dispatchEvent(new Event('input', { bubbles: true }));
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    } catch { /* The value assignment still stands. */ }
+    return true;
+  }
+
+  const setFieldValue = (field, value) => {
+    if (!field) return false;
+    return field.tagName === 'SELECT' ? setSelectValue(field, value) : setTextInput(field, value);
+  };
+
+  const fieldHolds = (field, value) => Boolean(field)
+    && normalizeText(field.tagName === 'SELECT'
+      ? (field.selectedOptions?.[0]?.textContent || field.value)
+      : field.value) === normalizeText(value);
+
+  // Fill both filter fields and confirm the framework kept the values.
+  async function fillSearchFields(course, courseInput, sectionInput) {
+    const specificSection = course.childSection || course.lectureSection;
+    setFieldValue(courseInput, course.courseCode);
+    await pause(20);
+    if (sectionInput && specificSection) setFieldValue(sectionInput, specificSection);
+    await pause(30);
+    if (!fieldHolds(courseInput, course.courseCode)) {
+      setFieldValue(courseInput, course.courseCode);
+      await pause(30);
+    }
+    if (sectionInput && specificSection && !fieldHolds(sectionInput, specificSection)) {
+      setFieldValue(sectionInput, specificSection);
+      await pause(30);
+    }
+    return fieldHolds(courseInput, course.courseCode)
+      && (!sectionInput || !specificSection || fieldHolds(sectionInput, specificSection));
+  }
+
+  // Exact "Add" wins; a longer "Add ..." label is only a fallback.
+  // Add labels are matched by leading word so "Add to Enlistment" and
+  // "<svg> Add" still count, while Apply Filter / Remove / Search never do.
+  const ADD_LABEL_BLOCK = /\b(FILTER|SEARCH|REMOVE|CANCEL|CLEAR|RESET|APPLY|ADD ALL)\b/;
+
+  function addLabelScore(control) {
+    const text = buttonText(control).replace(/^[^A-Z0-9]+/, '');
+    if (!text) return 0;
+    if (text === 'ADD') return 3;
+    if (/^ADD\b/.test(text) && !ADD_LABEL_BLOCK.test(text)) return 2;
+    return 0;
+  }
+
+  const isAddLabel = control => addLabelScore(control) > 0;
+
+  // A green Add inside a row that also carries Remove/Enlist/Cancel belongs to
+  // the Active Enlistment table, not to the search results.
+  function isEnlistmentAction(control) {
+    let row = control.closest?.('tr,[role="row"],li');
+    if (!row) {
+      let node = control.parentElement;
+      for (let depth = 0; node && node !== document.body && depth < 5; depth++, node = node.parentElement) {
+        if (looksLikeCourseEntry(node)) { row = node; break; }
       }
-      input.dispatchEvent(new Type('input', init));
-    };
-    emit('deleteContentBackward', '');
-    try { write(next); } catch { input.value = next; }
-    if (input.value !== next) input.value = next;
-    emit('insertText', next);
-    input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    if (!row) return false;
+    return [...(row.querySelectorAll?.(CONTROL_SELECTOR) || [])]
+      .some(item => controlHasLabel(item, 'REMOVE') || controlHasLabel(item, 'ENLIST') || controlHasLabel(item, 'CANCEL'));
+  }
+
+  const ADD_SELECTOR = [
+    'a[href="#active-enlistment"]',
+    'a[href*="active-enlistment"]',
+    'a.bg-green-500',
+    'button.bg-green-500',
+    '[role="button"].bg-green-500',
+    '[class*="bg-green-"]',
+  ].join(',');
+
+  // Pass 1: controls that match the inspected AMIS markup.
+  function observedAddControls() {
+    return [...(document.querySelectorAll?.(ADD_SELECTOR) || [])]
+      .filter(control => control.tagName !== 'HTML' && visible(control)
+        && isAddLabel(control) && !isEnlistmentAction(control));
+  }
+
+  // Pass 2: any interactive element labelled Add.
+  function labelledAddControls() {
+    return controlsIn(document)
+      .filter(control => isAddLabel(control) && !isEnlistmentAction(control));
+  }
+
+  // Pass 3: plain div/span buttons found by their exact text through the
+  // browser's own XPath engine (cheap even on a large page).
+  function textAddControls() {
+    if (typeof document.evaluate !== 'function' || !globalThis.XPathResult) return [];
+    const fold = 'translate(normalize-space(.),"abcdefghijklmnopqrstuvwxyz","ABCDEFGHIJKLMNOPQRSTUVWXYZ")';
+    const expressions = [
+      `//*[self::button or self::a or @role="button" or @onclick or @tabindex][contains(${fold},"ADD")]`,
+      `//*[contains(@class,"green")][contains(${fold},"ADD")]`,
+    ];
+    const found = [];
+    for (const expression of expressions) {
+      let snapshot;
+      try {
+        snapshot = document.evaluate(expression, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+      } catch { continue; }
+      for (let index = 0; index < snapshot.snapshotLength; index++) found.push(snapshot.snapshotItem(index));
+    }
+    return [...new Set(found)].filter(control => control && visible(control)
+      && isAddLabel(control) && !isEnlistmentAction(control));
+  }
+
+  // Climb from the Add control to the row that carries the course text.
+  function rowCandidateFor(control) {
+    const structural = control.closest?.('tr,[role="row"],li');
+    if (structural) return structural;
+    let best = null;
+    let node = control.parentElement;
+    for (let depth = 0; node && node !== document.body && depth < 10; depth++, node = node.parentElement) {
+      if (/\b(APPLY FILTER|ACTIVE ENLISTMENT)\b/.test(buttonText(node))) break;
+      best = node;
+      if (looksLikeCourseEntry(node)) return node;
+    }
+    return best;
+  }
+
+  // Higher score means a better row match; -1 rejects the row entirely.
+  function addRowMatchScore(row, course) {
+    if (!row) return -1;
+    const text = enrollmentRowText(row);
+    if (!containsWholeValue(text, course.courseCode)) return -1;
+    const targets = plannedSections(course);
+    if (!targets.length) return 1;
+    const matched = targets.filter(section => containsWholeSection(text, section));
+    if (!matched.length) return -1;
+    const specific = course.childSection || course.lectureSection;
+    let score = matched.length;
+    if (specific && matched.includes(specific)) score += 4;
+    if (matched.length === targets.length) score += 8;
+    return score;
+  }
+
+  function bestAddFor(controls, course) {
+    const specific = course.childSection || course.lectureSection;
+    const candidates = [];
+    for (const add of controls) {
+      let row = rowCandidateFor(add);
+      let score = addRowMatchScore(row, course);
+      // Rowspan layouts put the course code on the row above the Add cell.
+      if (score < 0 && row?.previousElementSibling) {
+        const above = row.previousElementSibling;
+        const aboveScore = addRowMatchScore(above, course);
+        if (aboveScore >= 0) { row = above; score = aboveScore; }
+      }
+      if (score < 0) continue;
+      candidates.push({
+        add,
+        row,
+        score,
+        label: addLabelScore(add),
+        specific: Boolean(specific && containsWholeSection(enrollmentRowText(row), specific)),
+      });
+    }
+    if (!candidates.length) return null;
+    const specificMatches = candidates.filter(item => item.specific);
+    if (specific && !specificMatches.length) return null; // never add another section
+    const pool = (specificMatches.length ? specificMatches : candidates)
+      .sort((a, b) => (b.score - a.score) || (b.label - a.label));
+    return { add: pool[0].add, row: pool[0].row };
+  }
+
+  // The label and XPath discovery passes are expensive on a big page, so a
+  // lookup is reused for a moment while the result table settles.
+  let addLookupCache = { key: '', at: 0, value: null };
+  // One pass over the result rows, then every course can be matched against the
+  // snapshot. Keeps a large broad-search table from being scanned per course.
+  function addCandidates() {
+    const candidates = [];
+    const seen = new Set();
+    for (const discover of [observedAddControls, labelledAddControls, textAddControls]) {
+      for (const add of discover()) {
+        const row = rowCandidateFor(add);
+        if (!row || seen.has(row)) continue;
+        seen.add(row);
+        candidates.push({ add, row });
+      }
+      if (candidates.length) break;
+    }
+    return candidates;
   }
 
   function addResultFor(course) {
-    const specific = course.childSection || course.lectureSection;
-    const rows = [...(document.querySelectorAll?.('tr.transition-all,tr,[role="row"]') || [])].filter(visible);
-    const exactRows = rows.filter(row => rowMatchesCourse(row, course));
-    const sectionRows = exactRows.length ? exactRows : rows.filter(row =>
-      containsWholeValue(enrollmentRowText(row), course.courseCode)
-      && specific && containsWholeSection(enrollmentRowText(row), specific));
-    for (const row of sectionRows) {
-      const byLabel = controlsIn(row).find(control => controlHasLabel(control, 'ADD'));
-      const byObservedAction = [...(row.querySelectorAll?.(
-        'a[href="#active-enlistment"].bg-green-500,a[href="#active-enlistment"],a.bg-green-500,button.bg-green-500',
-      ) || [])].find(visible);
-      const add = byLabel || byObservedAction;
-      if (add) return { add, row };
+    const key = `${course.courseCode}|${plannedSections(course).join(',')}`;
+    const now = Date.now();
+    if (addLookupCache.key === key && now - addLookupCache.at < 60) return addLookupCache.value;
+    let value = null;
+    for (const discover of [observedAddControls, labelledAddControls, textAddControls]) {
+      const result = bestAddFor(discover(), course);
+      if (result) { value = result; break; }
     }
-
-    for (const add of controlsIn(document).filter(control => controlHasLabel(control, 'ADD'))) {
-      let node = add.parentElement;
-      for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
-        const text = normalizeText(node.textContent);
-        if (text.includes('ACTIVE ENLISTMENT') && text.includes('SEARCH CLASS')) break;
-        if (rowMatchesCourse(node, course)) return { add, row: node };
-      }
-    }
-    return null;
+    addLookupCache = { key, at: now, value };
+    return value;
   }
 
   function enableMatchedAdd(control, row, course) {
-    if (!control || !row || !controlHasLabel(control, 'ADD')
-        && !control.matches?.('a[href="#active-enlistment"].bg-green-500,button.bg-green-500')) return false;
-    if (!rowMatchesCourse(row, course)
-        && !(containsWholeValue(enrollmentRowText(row), course.courseCode)
-          && containsWholeSection(enrollmentRowText(row), course.childSection || course.lectureSection))) return false;
+    if (!control || !row || !isAddLabel(control)) return false;
+    if (addRowMatchScore(row, course) < 0) return false;
     if (control.closest?.('fieldset:disabled,[inert]')) return false;
     control.disabled = false;
     control.removeAttribute?.('disabled');
     control.removeAttribute?.('aria-disabled');
-    control.classList?.remove('disabled', 'is-disabled', 'pointer-events-none', 'cursor-not-allowed');
+    control.classList?.remove('disabled', 'is-disabled', 'pointer-events-none', 'cursor-not-allowed', 'opacity-60');
     if (control.style) control.style.pointerEvents = 'auto';
+    control.tabIndex = 0;
     return !isDisabledControl(control);
   }
 
-  function searchSettled(course) {
-    const found = addResultFor(course);
+  const ADD_SUCCESS_TEXT = /\b(CLASS SUCCESSFULLY UPDATED|SUCCESSFULLY ADDED|SUCCESSFULLY BOOKMARKED)\b/;
+
+  function addPageToast() {
+    return normalizeText(document.body?.textContent || '');
+  }
+
+  // Signals that the Add request has been accepted, without waiting for the
+  // enlistment table to finish re-rendering.
+  function addRequestSignal(control, course, baselineToast) {
+    return () => {
+      if (enlistmentHasBookmarkedCourse(course)) return 'bookmarked';
+      if (actionConfirmationDialogs('add').length) return 'dialog';
+      if (!baselineToast && ADD_SUCCESS_TEXT.test(addPageToast())) return 'toast';
+      if (control.getAttribute?.('aria-busy') === 'true') return 'busy';
+      if (control.isConnected === false) return 'detached';
+      return null;
+    };
+  }
+
+  // Activation ladder from the cleanest event to the most explicit fallbacks.
+  async function activateAddControl(add, course) {
+    const baselineToast = ADD_SUCCESS_TEXT.test(addPageToast());
+    const signal = addRequestSignal(add, course, baselineToast);
+    const rungs = [
+      ['click', () => { try { add.focus?.(); } catch { /* Continue with click. */ } add.click(); }],
+      ['prototype-click', () => {
+        const proto = add.tagName === 'A' ? globalThis.HTMLAnchorElement?.prototype
+          : add.tagName === 'BUTTON' ? globalThis.HTMLButtonElement?.prototype
+            : globalThis.HTMLElement?.prototype;
+        if (proto?.click) proto.click.call(add);
+        else add.click();
+      }],
+      ['pointer-sequence', () => dispatchMouseFallback(add)],
+      ['enter-key', () => pressKey(add, 'Enter')],
+      ['space-key', () => pressKey(add, ' ')],
+      ['form-submit', () => {
+        const form = add.closest?.('form');
+        if (form?.requestSubmit) form.requestSubmit(add);
+        else if (form?.submit) form.submit();
+      }],
+    ];
+    for (const [name, run] of rungs) {
+      if (signal()) return name;
+      // A row that already exists means the request went through; stop
+      // stacking activations so AMIS only receives one Add per section.
+      if (name !== 'click' && enlistmentHasCourse(course)) return 'click';
+      try { run(); } catch { continue; }
+      const hit = await waitForStep(signal, 600);
+      if (hit) return name;
+      if (!add.isConnected) return name;
+    }
+    return null;
+  }
+
+  // Dispatch the Add click and return immediately. The Bookmarked check in
+  // the caller confirms it, so the next course's search overlaps the response
+  // instead of waiting for it.
+  function fireAddRequest(control, course) {
+    if (!isAddLabel(control)) {
+      throw new Error('Refusing to activate a control that is not labeled Add.');
+    }
+    if (isDisabledControl(control)) return false;
+    try { control.focus?.({ preventScroll: true }); } catch { /* Detached control. */ }
+    try { control.click(); } catch { return false; }
+    try { console.info(`[GradeSim] Add for ${course.courseCode} ${course.sections.join(' / ')} fired.`); } catch { /* Logging is optional. */ }
+    return true;
+  }
+
+  // Fire the Add request and return as soon as AMIS acknowledges it. The
+  // Bookmarked confirmation is awaited by the caller so the next search can
+  // start in parallel.
+  async function triggerAddRequest(control, course) {
+    if (!isAddLabel(control)) {
+      throw new Error('Refusing to activate a control that is not labeled Add.');
+    }
+    if (isDisabledControl(control)) return false;
+    const used = await activateAddControl(control, course);
+    if (used) {
+      try { console.info(`[GradeSim] Add for ${course.courseCode} ${course.sections.join(' / ')} used ${used}.`); } catch { /* Logging is optional. */ }
+    }
+    await acceptAmisConfirmation('add');
+    return Boolean(used) || enlistmentHasCourse(course);
+  }
+
+  // Walking every leaf node is expensive, so throttle it: the search wait only
+  // needs to know about "no data" long after the rows failed to appear.
+  let noResultsCache = { at: 0, value: false };
+  function noSearchResults() {
+    const now = Date.now();
+    if (now - noResultsCache.at < 250) return noResultsCache.value;
+    const value = [...(document.querySelectorAll?.('td,div,p,span') || [])]
+      .some(el => visible(el) && (el.children?.length || 0) === 0
+        && /\bNO (DATA AVAILABLE|RESULTS|MATCHING RECORDS|CLASSES? FOUND|RECORDS FOUND)\b/.test(buttonText(el)));
+    noResultsCache = { at: now, value };
+    return value;
+  }
+
+  function applyFilterControl() {
+    const scopes = [filterPanel(), document].filter(Boolean);
+    for (const scope of scopes) {
+      const observed = [...(scope.querySelectorAll?.(
+        'button.bg-blue-600,button[type="submit"],button,input[type="submit"],[role="button"]',
+      ) || [])].find(control => visible(control) && /^APPLY FILTER\b/.test(buttonText(control)));
+      if (observed) return observed;
+      const labelled = controlsIn(scope).find(control => /^APPLY FILTER\b/.test(buttonText(control)));
+      if (labelled) return labelled;
+    }
+    return null;
+  }
+
+  // Apply Filter with one click; the caller's result wait retries with Enter
+  // and a form submit only when nothing renders, so a working click never
+  // fires a second search request.
+  function activateFilter(apply) {
+    try { apply.focus?.({ preventScroll: true }); } catch { /* Continue with the click. */ }
+    try { apply.click(); } catch { /* Keyboard fallback below. */ }
+  }
+
+  // Poll for the result row while accepting an Add dialog that AMIS may still
+  // be showing for the previous course.
+  async function waitForResults(course, timeout) {
+    const started = Date.now();
+    let nextNoResultsCheck = started + 600;
+    while (Date.now() - started < timeout) {
+      const result = addResultFor(course);
+      if (result) return result;
+      const now = Date.now();
+      if (now >= nextNoResultsCheck) {
+        nextNoResultsCheck = now + 250;
+        if (noSearchResults()) return null;
+      }
+      if (actionConfirmationDialogs('add').length) await acceptAmisConfirmation('add');
+      await pause(FAST_POLL);
+    }
+    return addResultFor(course);
+  }
+
+  async function runFilterSearch(apply, course) {
+    activateFilter(apply);
+    let found = await waitForResults(course, SEARCH_RETRY_WINDOW);
     if (found) return found;
-    const empty = [...(document.querySelectorAll?.('td,div,p,span') || [])]
-      .some(el => visible(el) && /\bNO (DATA AVAILABLE|RESULTS|MATCHING RECORDS)\b/.test(buttonText(el)));
-    return empty ? { add: null, row: null } : null;
+    pressKey(apply, 'Enter');
+    found = await waitForResults(course, SEARCH_RETRY_WINDOW);
+    if (found) return found;
+    try {
+      const form = apply.closest?.('form');
+      if (form?.requestSubmit) form.requestSubmit(apply);
+      else if (form?.submit) form.submit();
+    } catch { /* The caller reports a clear failure. */ }
+    return waitForResults(course, SEARCH_RETRY_WINDOW);
   }
 
   async function filterCourseRows(course) {
@@ -730,15 +1260,52 @@
     const { courseInput, sectionInput } = searchInputs();
     if (!courseInput) throw new Error('Could not locate AMIS Course Code search.');
     const specificSection = course.childSection || course.lectureSection;
-    setTextInput(courseInput, course.courseCode);
-    if (sectionInput && specificSection) setTextInput(sectionInput, specificSection);
-    const apply = controlsIn(filterPanel() || document).find(button => buttonText(button).includes('APPLY FILTER'));
+    const alreadyFilled = fieldHolds(courseInput, course.courseCode)
+      && (!sectionInput || !specificSection || fieldHolds(sectionInput, specificSection));
+    await fillSearchFields(course, courseInput, sectionInput);
+
+    if (alreadyFilled) {
+      const reused = addResultFor(course);
+      if (reused) return reused;
+    }
+
+    const apply = applyFilterControl();
     if (!apply) throw new Error('Could not locate the AMIS Apply Filter button.');
-    return activateDomControl(apply, () => searchSettled(course), {
-      timeout: 20000,
-      description: `search results for ${course.courseCode} ${specificSection || ''}`,
-      watch: document.querySelector?.('table') || document.body,
-    });
+    let found = await runFilterSearch(apply, course);
+
+    // Section formats vary between planners and AMIS. If the section filter
+    // hides every row, search by course code and match the section in the row.
+    if (!found && sectionInput && specificSection) {
+      setFieldValue(sectionInput, sectionInput.tagName === 'SELECT' ? '--' : '');
+      await pause(80);
+      found = await runFilterSearch(apply, course);
+    }
+
+    if (!found) {
+      try {
+        console.info('[GradeSim] Add detection failed', {
+          course: course.courseCode,
+          section: specificSection,
+          empty: noSearchResults(),
+          observed: observedAddControls().map(control => buttonText(control)),
+          labelled: labelledAddControls().map(control => buttonText(control)).slice(0, 12),
+          byText: textAddControls().map(control => buttonText(control)).slice(0, 12),
+          addButtons: [...(document.querySelectorAll?.('button,a,[role="button"],[role="menuitem"]') || [])]
+            .filter(control => /\bADD\b/.test(buttonText(control)))
+            .slice(0, 8)
+            .map(control => ({
+              tag: control.tagName,
+              className: String(control.className || '').slice(0, 80),
+              label: buttonText(control).slice(0, 40),
+              row: normalizeText(rowCandidateFor(control)?.textContent || '').slice(0, 180),
+            })),
+        });
+      } catch { /* Diagnostics are optional. */ }
+      throw new Error(noSearchResults()
+        ? `AMIS returned no class for ${course.courseCode} ${specificSection || ''}.`
+        : `AMIS did not expose a matching Add control for ${course.courseCode} ${specificSection || ''}.`);
+    }
+    return found;
   }
 
   function containsWholeValue(text, value) {
@@ -748,7 +1315,12 @@
 
   function containsWholeSection(text, value) {
     const escaped = String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
-    return new RegExp(`(^|[^A-Z0-9-])${escaped}(?=$|[\\s,;()/:])`, 'i').test(text);
+    if (new RegExp(`(^|[^A-Z0-9-])${escaped}(?=$|[\\s,;()/:])`, 'i').test(text)) return true;
+    // Tolerate AMIS variants such as "T1L" for "T-1L".
+    const squash = item => String(item || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const target = squash(value);
+    if (target.length < 2) return false;
+    return squash(text).includes(target);
   }
 
   function enrollmentRowText(row) {
@@ -779,74 +1351,202 @@
     return targets.length > 0 && targets.every(section => containsWholeSection(text, section));
   }
 
+  // One broad search can list every planned class at once. When it does, the
+  // Adds fire back to back instead of paying for one search request per course.
+  async function burstAddCourses(courses) {
+    if (!BURST_ADD_ENABLED || courses.length < 2) return [];
+    await ensureSearchPanelOpen();
+    const apply = applyFilterControl();
+    const { courseInput, sectionInput } = searchInputs();
+    if (!apply || !courseInput) return [];
+    setFieldValue(courseInput, '');
+    if (sectionInput) setFieldValue(sectionInput, sectionInput.tagName === 'SELECT' ? '--' : '');
+    activateFilter(apply);
+    const started = Date.now();
+    let found = [];
+    while (Date.now() - started < 3000) {
+      const candidates = addCandidates();
+      found = courses.filter(course =>
+        candidates.some(item => addRowMatchScore(item.row, course) >= 0));
+      if (found.length >= 2) break;
+      if (noSearchResults()) break;
+      await pause(FAST_POLL);
+    }
+    if (found.length < 2) return [];
+    try { console.info(`[GradeSim] Broad search listed ${found.length}/${courses.length} planned courses.`); } catch { /* Logging is optional. */ }
+    const fired = [];
+    for (const course of found) {
+      if (enlistmentHasCourse(course)) continue; // already in the stack, never add twice
+      const result = addResultFor(course);
+      if (!result?.add) continue;
+      if (isDisabledControl(result.add) && !enableMatchedAdd(result.add, result.row, course)) continue;
+      if (!fireAddRequest(result.add, course)) continue;
+      fired.push(course);
+      await pause(20);
+      if (actionConfirmationDialogs('add').length) await acceptAmisConfirmation('add');
+    }
+    return fired;
+  }
+
   async function addPlannedCourses(state) {
-    const courses = normalizePlannedCourses(state.courses);
+    const plannerCourses = normalizePlannedCourses(state.courses);
     const queue = Array.isArray(state.pendingCourses)
       ? state.pendingCourses.map(item => normalizePlannedCourses([item])[0]).filter(Boolean)
-      : courses.slice();
+      : plannerCourses.slice();
     state.pendingCourses = queue;
-    while (queue.length) {
-      const course = queue[0];
-      const alreadyAdded = enlistmentHasCourse(course);
-      if (alreadyAdded) {
-        queue.shift();
-        state.pendingCourses = queue;
-        state.completedAdditions = (state.completedAdditions || 0) + 1;
-        await setApplyState({ ...state, status: 'adding', pendingCourses: queue.slice(), updatedAt: Date.now() });
-        continue;
-      }
-      let verified = false;
-      for (let clickAttempt = 0; clickAttempt < 3 && !verified; clickAttempt++) {
-        if (enlistmentHasCourse(course)) {
-          verified = true;
-          break;
-        }
-        const result = await filterCourseRows(course);
-        const add = result?.add;
-        if (!add) {
-          if (clickAttempt < 2) {
-            await pause(500);
-            continue;
-          }
-          throw new Error(`AMIS did not expose a matching Add control for ${course.courseCode} ${course.sections.join(' / ')}.`);
-        }
-        if (isDisabledControl(add) && !enableMatchedAdd(add, result.row, course)) {
-          if (clickAttempt < 2) {
-            await pause(500);
-            continue;
-          }
-          throw new Error(`AMIS Add control remained disabled for ${course.courseCode} ${course.sections.join(' / ')}.`);
-        }
-        try {
-          await activateDomControl(add, () => actionConfirmationDialogs('add').length > 0
-            || enlistmentHasCourse(course), {
-            timeout: 8000,
-            description: `AMIS to respond to Add for ${course.courseCode} ${course.sections.join(' / ')}`,
-            fallbackDelay: 1000,
-            watch: enlistmentContainer() || add.parentElement,
-          });
-        } catch { /* Re-search and retry only after checking the enlistment state. */ }
-        await acceptAmisConfirmation('add');
-        verified = await waitForStep(() => enlistmentHasCourse(course), 6000);
-        if (!verified) await pause(400);
-      }
-      if (!verified) {
-        throw new Error(`AMIS did not verify ${course.courseCode} ${course.sections.join(' / ')} in Active Enlistment after 3 attempts.`);
-      }
-      queue.shift();
+    const savedIndex = Number(state.addIndex);
+    let i = Number.isSafeInteger(savedIndex) ? savedIndex : plannerCourses.length - queue.length;
+    i = Math.max(0, Math.min(i, plannerCourses.length));
+
+    // On resume, rewind to the first unconfirmed course so nothing is skipped.
+    const rewindTo = plannerCourses.findIndex((course, index) =>
+      index < i && !enlistmentHasBookmarkedCourse(course));
+    if (rewindTo >= 0) {
+      i = rewindTo;
+      queue.length = 0;
+      queue.push(...plannerCourses.slice(i));
       state.pendingCourses = queue;
+      state.addIndex = i;
+    }
+
+    const advance = async () => {
+      queue.shift();
+      i++;
+      state.pendingCourses = queue;
+      state.addIndex = i;
       state.completedAdditions = (state.completedAdditions || 0) + 1;
       await setApplyState({ ...state, status: 'adding', pendingCourses: queue.slice(), updatedAt: Date.now() });
-      await pause(350);
+      await pause(ADD_STEP_DELAY);
+    };
+
+    // The previous Add is confirmed while the next course is being searched.
+    let awaiting = null;
+    const settle = async () => {
+      if (!awaiting) return true;
+      const pending = awaiting;
+      if (await waitForAction(() => enlistmentHasBookmarkedCourse(pending.course), 'add', BOOKMARK_WINDOW)) {
+        awaiting = null;
+        return true;
+      }
+      // The row is in the stack but AMIS is slow to mark it Bookmarked: wait
+      // once more rather than firing a second Add for the same section.
+      if (enlistmentCourseState(pending.course).allPresent) {
+        if (await waitForAction(() => enlistmentHasBookmarkedCourse(pending.course), 'add', BOOKMARK_WINDOW)) {
+          awaiting = null;
+          return true;
+        }
+        return false;
+      }
+      // The fast click never landed. Retry once through the full ladder.
+      try {
+        await filterCourseRows(pending.course);
+        const retry = addResultFor(pending.course);
+        if (!retry?.add) return false;
+        if (isDisabledControl(retry.add) && !enableMatchedAdd(retry.add, retry.row, pending.course)) return false;
+        if (!(await triggerAddRequest(retry.add, pending.course))) return false;
+        if (!(await waitForAction(() => enlistmentHasBookmarkedCourse(pending.course), 'add', BOOKMARK_WINDOW))) return false;
+        awaiting = null;
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    // Fast path: when one broad search lists the classes, fire the Adds together.
+    if (!state.burstAddDone) {
+      try {
+        const bursted = await burstAddCourses(queue.slice());
+        if (bursted.length) {
+          await waitForAction(() => bursted.every(course => enlistmentHasBookmarkedCourse(course)),
+            'add', BOOKMARK_WINDOW);
+        }
+      } catch { /* The per-course loop below is the fallback. */ }
+      state.burstAddDone = true;
+      await setApplyState({ ...state, status: 'adding', updatedAt: Date.now() });
+    }
+
+    while (i < plannerCourses.length) {
+      const course = queue[0] || plannerCourses[i];
+      if (!course) throw new Error(`Planner course queue is missing item ${i + 1}.`);
+      const label = `${course.courseCode} ${course.sections.join(' / ')}`.trim();
+      const started = Date.now();
+
+      // Bookmarked already: move on to the next unvisited subject.
+      const current = enlistmentCourseState(course);
+      if (!current.missing.length && (current.targets.length > 0 || current.rows.length > 0)) {
+        await advance();
+        continue;
+      }
+
+      // Every planned section is already in the stack but not Bookmarked yet:
+      // wait, then stop rather than adding a duplicate.
+      if (current.allPresent) {
+        if (await waitForAction(() => enlistmentHasBookmarkedCourse(course), 'add', BOOKMARK_WINDOW)) {
+          await advance();
+          continue;
+        }
+        throw new Error(`${label} is present in Active Enlistment but is not Bookmarked.`);
+      }
+
+      // Search for this course while the previous Add is still settling.
+      try {
+        await filterCourseRows(course);
+      } catch { /* Retried below once the previous Add is confirmed. */ }
+
+      if (!(await settle())) {
+        throw new Error(`AMIS did not confirm ${awaiting?.label || 'the previous course'} as Bookmarked before adding ${label}.`);
+      }
+
+      // settle() may have searched the previous course; refresh this row.
+      let result = addResultFor(course);
+      if (!result) {
+        try { result = await filterCourseRows(course); } catch { result = null; }
+      }
+      if (enlistmentHasBookmarkedCourse(course)) {
+        await advance();
+        continue;
+      }
+      if (enlistmentCourseState(course).allPresent) {
+        // A previous Add for this course is still landing: never add twice.
+        if (await waitForAction(() => enlistmentHasBookmarkedCourse(course), 'add', BOOKMARK_WINDOW)) {
+          await advance();
+          continue;
+        }
+        throw new Error(`${label} is present in Active Enlistment but is not Bookmarked.`);
+      }
+      if (!result?.add) {
+        throw new Error(`AMIS did not expose a matching Add control for ${course.courseCode} ${course.childSection || course.lectureSection || ''}.`);
+      }
+      if (isDisabledControl(result.add) && !enableMatchedAdd(result.add, result.row, course)) {
+        throw new Error(`AMIS Add control remained disabled for ${label}.`);
+      }
+      // Click and move on; settle() verifies this Add while the next search runs.
+      if (!fireAddRequest(result.add, course)) {
+        if (!(await triggerAddRequest(result.add, course))) {
+          throw new Error(`AMIS did not accept the Add request for ${label}.`);
+        }
+      }
+      awaiting = { course, label };
+      await advance();
+      try { console.info(`[GradeSim] ${label} requested in ${Date.now() - started} ms.`); } catch { /* Logging is optional. */ }
+    }
+
+    if (!(await settle())) {
+      throw new Error(`AMIS did not confirm ${awaiting?.label || 'the last course'} as Bookmarked.`);
     }
   }
 
   async function completeApplySchedule(state) {
     if (state.pendingCourses?.length) throw new Error('AMIS still has courses waiting to be added.');
-    const missing = (state.courses || []).filter(course => !enlistmentHasCourse(course));
+    const courses = normalizePlannedCourses(state.courses);
+    const missing = courses.filter(course => !enlistmentHasBookmarkedCourse(course));
     if (missing.length) {
-      throw new Error(`Could not verify these courses in Active Enlistment: ${missing.map(course => `${course.courseCode} ${course.sections.join(' / ')}`).join(', ')}.`);
+      throw new Error(`Could not verify these courses as Bookmarked in Active Enlistment: ${missing.map(course => `${course.courseCode} ${course.sections.join(' / ')}`).join(', ')}.`);
     }
+    if (!enlistmentContainsOnlyCourses(courses)) {
+      throw new Error('Active Enlistment contains a course that is not part of the plan.');
+    }
+    try { console.info(`[GradeSim] Schedule applied in ${Date.now() - (Number(state.startedAt) || Date.now())} ms.`); } catch { /* Logging is optional. */ }
     applyRunning = false;
     await chrome.storage.local.remove(APPLY_STORAGE_KEY);
     applyState = null;
@@ -895,6 +1595,7 @@
       ...rawState,
       courses,
       pendingCourses: courses.map(course => ({ ...course, sections: [...course.sections] })),
+      addIndex: 0,
       removalsComplete: false,
       active: true,
       status: 'waiting-for-enrollment',
@@ -919,8 +1620,7 @@
     try {
       await waitUntil(() => hasEnrollmentSection() &&
         enlistmentStateReady() &&
-        document.querySelector?.('button') &&
-        document.body?.textContent?.includes('Search Class'), {
+        document.querySelector?.('button'), {
         timeout: 90000, description: 'the AMIS enrollment controls',
       });
       const latest = (await chrome.storage.local.get(APPLY_STORAGE_KEY))[APPLY_STORAGE_KEY] || state;
@@ -928,13 +1628,38 @@
       if (!latest.removalsComplete) {
         await setApplyState({ ...latest, status: 'removing', updatedAt: Date.now() });
         await removeExistingCourses(latest);
+        if (!enlistmentIsEmpty()) {
+          throw new Error('AMIS Active Enlistment is not blank yet; course addition has not started.');
+        }
         latest.removalsComplete = true;
+        latest.pendingCourses = normalizePlannedCourses(latest.courses);
+        latest.addIndex = 0;
+        latest.status = 'adding';
+        await setApplyState({
+          ...latest,
+          pendingCourses: latest.pendingCourses.map(course => ({ ...course, sections: [...course.sections] })),
+          updatedAt: Date.now(),
+        });
+      } else {
+        const courses = normalizePlannedCourses(latest.courses);
+        if (Number(latest.addIndex) > 0 && enlistmentIsEmpty()) {
+          latest.addIndex = 0;
+          latest.pendingCourses = courses;
+          await setApplyState({
+            ...latest,
+            addIndex: 0,
+            pendingCourses: courses.map(course => ({ ...course, sections: [...course.sections] })),
+            updatedAt: Date.now(),
+          });
+        }
+        if (!enlistmentContainsOnlyCourses(courses)) {
+          throw new Error('Active Enlistment does not match the saved planner queue; refusing to add over unexpected courses.');
+        }
       }
       if (!ADD_PHASE_ENABLED) {
         await finishRemovalPhase(latest);
         return;
       }
-      latest.pendingCourses ||= normalizePlannedCourses(latest.courses);
       await addPlannedCourses(latest);
       await completeApplySchedule(latest);
     } catch (error) {
@@ -1127,11 +1852,11 @@
       if (tab === 'gradesim') {
         return gradesimReady
           ? 'Course planner ready. Your grades and plan stay in your browser.'
-          : 'Loading course planner. If it doesn’t appear, open it in a new tab.';
+          : 'Loading course planner. If it doesnâ€™t appear, open it in a new tab.';
       }
       return roomTbaReady
         ? 'Your plan is saved on this device. AMIS enlistment stays under your control.'
-        : 'Loading class schedule. If it doesn’t appear, open it in a new tab.';
+        : 'Loading class schedule. If it doesnâ€™t appear, open it in a new tab.';
     }
 
     function mountGradeSim(handoff) {
