@@ -96,6 +96,154 @@
     return groupPlannedSections(rawSections);
   }
 
+  function formatClock(minutes) {
+    const hour24 = Math.floor(minutes / 60);
+    const hour = hour24 % 12 || 12;
+    return `${hour}:${String(minutes % 60).padStart(2, '0')} ${hour24 < 12 ? 'AM' : 'PM'}`;
+  }
+
+  function meetingRecords(value, depth = 0, output = []) {
+    if (!value || depth > 5) return output;
+    if (typeof value === 'object' && typeof value.nodeType === 'number') return output;
+    if (Array.isArray(value)) {
+      for (const item of value) meetingRecords(item, depth + 1, output);
+      return output;
+    }
+    if (typeof value !== 'object') return output;
+    const day = value.date || value.day || value.days || value.weekday || value.weekdays;
+    const start = value.start_time || value.startTime || value.start || value.from;
+    const end = value.end_time || value.endTime || value.end || value.to;
+    if (day && start && end) output.push({ date: day, start_time: start, end_time: end });
+    for (const child of Object.values(value)) {
+      if (child && typeof child === 'object') meetingRecords(child, depth + 1, output);
+    }
+    return output;
+  }
+
+  function plannerScheduleOfferings(courses, term) {
+    const planned = new Set((courses || []).flatMap(course =>
+      (course.sections || []).map(section => `${normalizeText(course.courseCode)}|${normalizeText(section)}`)));
+    const offerings = [];
+    const add = (code, section, type, record, text) => {
+      const courseCode = normalizeText(code), sectionCode = normalizeText(section);
+      if (!planned.has(`${courseCode}|${sectionCode}`)) return;
+      const raw = meetingRecords(record);
+      const dates = raw.length ? raw : data.meetingsFromText(text || '');
+      if (!dates.length) return;
+      offerings.push({
+        course: { course_code: courseCode }, section: sectionCode, type,
+        term_id: term == null ? null : Number(term), class_dates: dates,
+      });
+    };
+
+    try {
+      const stored = JSON.parse(globalThis.localStorage?.getItem?.('room-tba-planner') || 'null');
+      if (Array.isArray(stored?.plans)) {
+        const termKey = String(term || globalThis.localStorage?.getItem?.('active-term-id') || '');
+        const activeId = termKey && stored.activePlanIdByTerm?.[termKey];
+        const plan = stored.plans.find(item => item?.id === activeId)
+          || stored.plans.find(item => termKey && String(item?.termId) === termKey)
+          || stored.plans[0];
+        for (const section of plan?.sections || []) {
+          if (!section?.stale) add(section.courseCode, section.section, section.type, section, JSON.stringify(section));
+        }
+      }
+    } catch { /* Continue with the currently rendered planner details. */ }
+
+    for (const card of document.querySelectorAll?.('.planner-offering') || []) {
+      const code = card.querySelector?.('.planner-offering__course')?.textContent;
+      for (const part of card.querySelectorAll?.('.planner-offering__part') || []) {
+        const section = part.querySelector?.('.planner-offering__part-section')?.textContent;
+        const type = part.querySelector?.('.planner-offering__part-type')?.textContent || 'LEC';
+        add(code, section, type, part, part.textContent);
+      }
+    }
+    return offerings;
+  }
+
+  function plannerNodeMatches(node, courseCode, section) {
+    const text = normalizeText(node?.textContent);
+    const escape = value => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    const hasCourse = new RegExp(`(^|[^A-Z0-9])${escape(courseCode)}(?=$|[^A-Z0-9])`, 'i').test(text);
+    const hasSection = new RegExp(`(^|[^A-Z0-9-])${escape(section)}(?=$|[\\s,;()/:])`, 'i').test(text);
+    return hasCourse && hasSection;
+  }
+
+  function plannerVisualConflict(courses) {
+    const blocks = [];
+    const candidates = [...(document.querySelectorAll?.(
+      '[data-amis-instructor],.planner-offering__part,[class*="schedule-event"],[class*="course-block"],[data-course][data-section]',
+    ) || [])].filter(node => visible(node) && node.getClientRects?.().length);
+    for (const course of courses || []) {
+      for (const section of course.sections || []) {
+        for (const node of candidates) {
+          const attrs = node.dataset || {};
+          const dataMatches = normalizeText(attrs.course) === normalizeText(course.courseCode)
+            && normalizeText(attrs.section) === normalizeText(section);
+          if (!dataMatches && !plannerNodeMatches(node, course.courseCode, section)) continue;
+          let block = null;
+          for (let parent = node.parentElement, depth = 0; parent && depth < 8; parent = parent.parentElement, depth++) {
+            if (!plannerNodeMatches(parent, course.courseCode, section)) continue;
+            const style = globalThis.getComputedStyle?.(parent);
+            const className = typeof parent.className === 'string' ? parent.className : '';
+            if (style?.position === 'absolute'
+                || (style?.gridRowStart && style.gridRowStart !== 'auto')
+                || (style?.gridColumnStart && style.gridColumnStart !== 'auto')
+                || /schedule-event|course-block|planner-event|timetable-event/i.test(className)) {
+              block = parent;
+            }
+          }
+          if (!block) continue;
+          const rect = block.getBoundingClientRect();
+          if (rect.width > 2 && rect.height > 2
+              && rect.width < (globalThis.innerWidth || 5000) * 0.8
+              && rect.height < (globalThis.innerHeight || 5000) * 0.8) {
+            blocks.push({ courseCode: course.courseCode, section, block, rect });
+            break;
+          }
+        }
+      }
+    }
+    for (let i = 0; i < blocks.length; i++) {
+      for (let j = i + 1; j < blocks.length; j++) {
+        const a = blocks[i], b = blocks[j];
+        if (a.block === b.block) continue;
+        const overlapX = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
+        const overlapY = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
+        if (overlapX > 2 && overlapY > 2) return { first: a, second: b };
+      }
+    }
+    return null;
+  }
+
+  function validatePlannedSchedule(courses, term) {
+    const liveClasses = usable() && Array.isArray(cache.classes)
+      && (term == null || String(cache.term) === String(term)) ? cache.classes : [];
+    const offerings = [...liveClasses, ...plannerScheduleOfferings(courses, term)];
+    const result = data.scheduleConflicts(courses, offerings, term);
+    if (result.conflicts.length) {
+      const conflict = result.conflicts[0];
+      const days = conflict.days.join('/');
+      const time = `${formatClock(conflict.start)}–${formatClock(conflict.end)}`;
+      return {
+        ok: false,
+        message: `${conflict.first.courseCode} ${conflict.first.section} overlaps ${conflict.second.courseCode} ${conflict.second.section} in your planner on ${days} (${time}). Create a valid, non-conflicting planner schedule before applying. Courses already in AMIS are not treated as conflicts.`,
+      };
+    }
+    if (result.missing.length) {
+      const visual = plannerVisualConflict(courses);
+      if (visual) {
+        return {
+          ok: false,
+          message: `${visual.first.courseCode} ${visual.first.section} overlaps ${visual.second.courseCode} ${visual.second.section} in the planner grid. Create a valid, non-conflicting planner schedule before applying.`,
+        };
+      }
+    }
+    // Missing AMIS time metadata is not evidence of a conflict. The visible
+    // planner grid is the final fallback, so valid plans are not rejected.
+    return { ok: true };
+  }
+
   function syncLockState() {
     const locked = Boolean(applyState?.active);
     if (locked) {
@@ -191,6 +339,33 @@
       confirmModal.setAttribute('aria-modal', 'true');
       confirmModal.setAttribute('data-amis-confirm-modal', 'true');
 
+      const warningModal = document.createElement('div');
+      warningModal.className = 'modal-backdrop';
+      warningModal.hidden = true;
+      warningModal.setAttribute('role', 'alertdialog');
+      warningModal.setAttribute('aria-modal', 'true');
+      warningModal.setAttribute('data-amis-conflict-modal', 'true');
+      const warningCard = document.createElement('div');
+      warningCard.className = 'modal-card';
+      const warningTitle = document.createElement('h2');
+      warningTitle.className = 'modal-title';
+      warningTitle.textContent = 'Schedule needs attention';
+      warningTitle.id = `gradesim-conflict-title-${connectViews.size + 1}`;
+      const warningBody = document.createElement('p');
+      warningBody.className = 'modal-body';
+      warningBody.id = `gradesim-conflict-description-${connectViews.size + 1}`;
+      const warningActions = document.createElement('div');
+      warningActions.className = 'modal-actions';
+      const warningClose = document.createElement('button');
+      warningClose.type = 'button';
+      warningClose.className = 'modal-btn modal-btn--cancel';
+      warningClose.textContent = 'Close';
+      warningModal.setAttribute('aria-labelledby', warningTitle.id);
+      warningModal.setAttribute('aria-describedby', warningBody.id);
+      warningActions.append(warningClose);
+      warningCard.append(warningTitle, warningBody, warningActions);
+      warningModal.append(warningCard);
+
       const modalCard = document.createElement('div');
       modalCard.className = 'modal-card';
       const modalTitle = document.createElement('h2');
@@ -232,7 +407,7 @@
       lockMessage.textContent = WAIT_MESSAGE;
       lockOverlay.append(lockMessage);
 
-      root.append(style, leftGroup, rightGroup, confirmModal, lockOverlay);
+      root.append(style, leftGroup, rightGroup, confirmModal, warningModal, lockOverlay);
 
       const view = {
         slot,
@@ -242,10 +417,14 @@
         applyButton,
         applyNotice: applyNoticeEl,
         confirmModal,
+        warningModal,
+        warningBody,
+        warningClose,
         cancelButton,
         confirmButton,
         lockOverlay,
         refreshing: false,
+        confirmedCourses: null,
       };
       connectViews.add(view);
 
@@ -265,6 +444,22 @@
 
       applyButton.addEventListener('click', () => {
         if (applyState?.active) return;
+        const courses = extractPlannedCourses(slot.dataset?.term);
+        if (!courses.length) {
+          warningBody.textContent = 'Add at least one scheduled course to your plan before applying it to AMIS.';
+          warningModal.hidden = false;
+          warningClose.focus();
+          return;
+        }
+        const term = Number(slot.dataset?.term) || Number(cache?.term) || null;
+        const validation = validatePlannedSchedule(courses, term);
+        if (!validation.ok) {
+          warningBody.textContent = validation.message;
+          warningModal.hidden = false;
+          warningClose.focus();
+          return;
+        }
+        view.confirmedCourses = courses;
         confirmModal.hidden = false;
         confirmModal.setAttribute('data-open', 'true');
         cancelButton.focus();
@@ -273,6 +468,7 @@
       const closeConfirmation = () => {
         confirmModal.hidden = true;
         confirmModal.setAttribute('data-open', 'false');
+        view.confirmedCourses = null;
         applyButton.focus();
       };
       cancelButton.addEventListener('click', closeConfirmation);
@@ -286,11 +482,27 @@
         }
       });
 
+      const closeWarning = () => {
+        warningModal.hidden = true;
+        applyButton.focus();
+      };
+      warningClose.addEventListener('click', closeWarning);
+      warningModal.addEventListener('click', event => {
+        if (event.target === warningModal) closeWarning();
+      });
+      warningModal.addEventListener('keydown', event => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          closeWarning();
+        }
+      });
+
       confirmButton.addEventListener('click', async () => {
         if (applyState?.active) return;
         confirmModal.hidden = true;
         confirmModal.setAttribute('data-open', 'false');
-        const courses = extractPlannedCourses(slot.dataset?.term);
+        const courses = view.confirmedCourses || [];
+        view.confirmedCourses = null;
         if (!courses.length) {
           status.textContent = 'Add at least one scheduled course to your plan before applying it to AMIS.';
           return;
@@ -301,6 +513,7 @@
           status: 'applying',
           term,
           courses,
+          pendingCourses: courses,
           startedAt: Date.now(),
         };
         applyState = payload;

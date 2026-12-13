@@ -31,6 +31,8 @@ function sanitizeApplyPayload(payload) {
   if (!courses.length) return null;
   return {
     courses,
+    pendingCourses: courses.map(course => ({ ...course, sections: [...course.sections] })),
+    removalsComplete: false,
     term: Number.isSafeInteger(Number(payload.term)) ? Number(payload.term) : null,
     active: true,
     status: 'waiting-for-enrollment',

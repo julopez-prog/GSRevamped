@@ -147,7 +147,15 @@
 
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const visible = el => !!el && el.isConnected !== false && (el.getClientRects?.().length ?? 1) > 0;
-  const buttonText = el => normalizeText(el?.textContent);
+  const CONTROL_SELECTOR = 'button,a,[role="button"],input[type="button"],input[type="submit"]';
+  const buttonText = el => {
+    const text = String(el?.textContent || el?.value || '').trim();
+    return normalizeText(text || el?.getAttribute?.('aria-label') || el?.getAttribute?.('title') || el?.dataset?.action);
+  };
+  const controlHasLabel = (el, label) => {
+    const text = buttonText(el);
+    return text === label || text.startsWith(`${label} `);
+  };
 
   function showApplyOverlay(active, message = WAIT_MESSAGE) {
     isApplyingLock = active;
@@ -215,199 +223,586 @@
   }
 
   function waitUntil(check, { timeout = 30000, interval = 250, description = 'AMIS page' } = {}) {
-    const started = Date.now();
     return new Promise((resolve, reject) => {
+      let observer = null;
+      let pollTimer = null;
+      let timeoutTimer = null;
+      let settled = false;
+      const cleanup = () => {
+        observer?.disconnect();
+        if (pollTimer) clearInterval(pollTimer);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+      };
+      const finish = (error, value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (error) reject(error);
+        else resolve(value);
+      };
       const poll = () => {
         let result;
         try { result = check(); } catch { result = null; }
-        if (result) return resolve(result);
-        if (Date.now() - started >= timeout) return reject(new Error(`Timed out waiting for ${description}.`));
-        setTimeout(poll, interval);
+        if (result) finish(null, result);
       };
+      if (typeof globalThis.MutationObserver === 'function' && document.documentElement) {
+        observer = new MutationObserver(poll);
+        observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+      }
+      pollTimer = setInterval(poll, interval);
+      timeoutTimer = setTimeout(() => finish(new Error(`Timed out waiting for ${description}.`)), timeout);
       poll();
     });
   }
 
-  function enrollmentRows() {
-    const activeList = document.querySelector?.('#active-enlistment, #active-enlistments');
-    let scope = activeList;
-    if (!scope) {
-      const heading = [...(document.querySelectorAll?.('h1,h2,h3,h4,h5,h6,[role="heading"]') || [])]
-        .find(node => visible(node) && buttonText(node) === 'ACTIVE ENLISTMENT');
-      scope = heading?.closest?.('section, article, .card, [class*="enlistment"]')
-        || heading?.parentElement?.parentElement
-        || null;
+  function dispatchMouseFallback(control) {
+    const view = control.ownerDocument?.defaultView || globalThis;
+    const base = { bubbles: true, cancelable: true, view, button: 0 };
+    try { control.focus?.(); } catch { /* Continue with the event fallback. */ }
+    const pointer = (type, buttons) => {
+      if (typeof globalThis.PointerEvent !== 'function') return;
+      try {
+        control.dispatchEvent(new PointerEvent(type, {
+          ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons,
+        }));
+      } catch { /* Some older browsers do not support synthetic pointer events. */ }
+    };
+    const mouse = (type, buttons) => {
+      try {
+        const event = typeof globalThis.MouseEvent === 'function'
+          ? new MouseEvent(type, { ...base, buttons })
+          : new Event(type, { bubbles: true, cancelable: true });
+        control.dispatchEvent(event);
+      } catch { /* The regular click and state verification remain the primary path. */ }
+    };
+    pointer('pointerdown', 1);
+    mouse('mousedown', 1);
+    pointer('pointerup', 0);
+    mouse('mouseup', 0);
+    mouse('click', 0);
+  }
+
+  async function activateDomControl(control, check, {
+    timeout = 30000, description = 'the AMIS page to update', fallbackDelay = 1200,
+    watch = control.parentElement || document.documentElement,
+  } = {}) {
+    let observedMutation = false;
+    let observer = null;
+    if (typeof globalThis.MutationObserver === 'function' && watch) {
+      observer = new MutationObserver(() => { observedMutation = true; });
+      observer.observe(watch, { childList: true, subtree: true, attributes: true, characterData: true });
     }
+    const clickStarted = Date.now();
+    try {
+      control.focus?.();
+      control.click();
+    } catch { /* Try the framework-friendly pointer/mouse fallback below. */ }
+    const clickDuration = Date.now() - clickStarted;
+    const started = Date.now();
+    while (Date.now() - started < fallbackDelay) {
+      let changed = false;
+      try { changed = Boolean(check()); } catch { /* Keep waiting for a usable DOM state. */ }
+      if (changed) {
+        observer?.disconnect();
+        return true;
+      }
+      await pause(100);
+    }
+    const mayFallback = !observedMutation && clickDuration < 120
+      && control.isConnected !== false && !control.disabled
+      && control.getAttribute?.('aria-busy') !== 'true'
+      && !control.closest?.('[aria-busy="true"]');
+    observer?.disconnect();
+    if (mayFallback) dispatchMouseFallback(control);
+    return waitUntil(check, { timeout, description });
+  }
+
+  function findExactText(text) {
+    const matches = [...(document.querySelectorAll?.('h1,h2,h3,h4,h5,h6,div,span,p,strong,label') || [])]
+      .filter(el => visible(el) && buttonText(el) === text);
+    return matches.find(el => !matches.some(other => other !== el && el.contains?.(other))) || null;
+  }
+
+  function controlsIn(scope) {
+    return [...(scope?.querySelectorAll?.(CONTROL_SELECTOR) || [])].filter(visible);
+  }
+
+  const looksLikeCourseEntry = el => {
+    const text = normalizeText(el?.textContent);
+    return /(?:^|\s)[A-Z][A-Z0-9&-]*(?:\s+[A-Z0-9&-]+)*\s+\d{1,3}[A-Z]?(?:\s|$)/.test(text);
+  };
+  const isDisabledControl = control => {
+    let pointerEvents = control?.style?.pointerEvents;
+    try { pointerEvents ||= globalThis.getComputedStyle?.(control)?.pointerEvents; } catch { /* Detached node. */ }
+    return Boolean(control?.disabled
+      || control?.hasAttribute?.('disabled')
+      || String(control?.getAttribute?.('aria-disabled')).toLowerCase() === 'true'
+      || control?.matches?.(':disabled')
+      || control?.classList?.contains('disabled')
+      || control?.classList?.contains('is-disabled')
+      || control?.classList?.contains('pointer-events-none')
+      || pointerEvents === 'none');
+  };
+
+  function enlistmentContainer() {
+    const byId = document.querySelector?.('#active-enlistment, #active-enlistments');
+    if (byId) return byId;
+    const heading = findExactText('ACTIVE ENLISTMENT');
+    if (!heading) return null;
+    let node = heading.parentElement;
+    while (node && node !== document.body) {
+      const searchSibling = [...(node.children || [])].find(child =>
+        !child.contains?.(heading) && /\bSEARCH CLASS\b/.test(buttonText(child)));
+      if (searchSibling) return [...node.children].find(child => child.contains?.(heading)) || heading.parentElement;
+      const controls = controlsIn(node);
+      const hasAction = controls.some(control => controlHasLabel(control, 'REMOVE') || controlHasLabel(control, 'CANCEL'));
+      if (hasAction || /\bNO ACTIVE ENLISTMENT\b/.test(normalizeText(node.textContent))) return node;
+      node = node.parentElement;
+    }
+    return heading.parentElement;
+  }
+
+  function enlistmentRows() {
+    const scope = enlistmentContainer();
     if (!scope) return [];
-
-    const candidates = [...(scope.querySelectorAll?.('tr,[role="row"],.grid.grid-cols-5,.enlistment-row,.active-enlistment-row,li') || [])];
-    const rows = candidates.filter(row => visible(row)
-      && [...(row.querySelectorAll?.('button,a') || [])].some(control => ['REMOVE', 'CANCEL', 'ENLIST'].includes(buttonText(control))));
-    if (rows.length) return [...new Set(rows)];
-
-    const fallback = [];
-    for (const control of scope.querySelectorAll?.('button,a') || []) {
-      if (!['REMOVE', 'CANCEL', 'ENLIST'].includes(buttonText(control))) continue;
-      let row = control.parentElement;
-      while (row && row !== scope) {
-        const text = normalizeText(row.textContent);
-        if (/\b(BOOKMARKED|ENLISTED|ENROLLED|FINALIZED)\b/.test(text)) {
-          fallback.push(row);
+    const actions = controlsIn(scope).filter(control =>
+      controlHasLabel(control, 'REMOVE') || controlHasLabel(control, 'CANCEL') || controlHasLabel(control, 'ENLIST'));
+    const rows = [];
+    for (const control of actions) {
+      const explicit = control.closest?.('.active-enlistment,tr,[role="row"],.enlistment-row');
+      if (explicit && explicit !== scope && looksLikeCourseEntry(explicit)
+          && controlsIn(explicit).filter(item => controlHasLabel(item, 'REMOVE') || controlHasLabel(item, 'CANCEL')).length <= 1) {
+        rows.push(explicit);
+        continue;
+      }
+      let node = control.parentElement;
+      while (node && node !== scope) {
+        const text = normalizeText(node.textContent);
+        if (looksLikeCourseEntry(node) && (/\b(BOOKMARKED|ENLISTED|ENROLLED|FINALIZED)\b/.test(text)
+            || controlsIn(node).some(item => controlHasLabel(item, 'REMOVE')))) {
+          rows.push(node);
           break;
         }
-        row = row.parentElement;
+        node = node.parentElement;
       }
     }
-    return [...new Set(fallback)].filter(visible);
+    return [...new Set(rows)].filter(visible);
+  }
+
+  function enlistmentAction(label) {
+    const controls = controlsIn(enlistmentContainer()).filter(control => controlHasLabel(control, label));
+    return controls.find(control => !isDisabledControl(control)) || controls[0] || null;
+  }
+
+  function enlistmentIsEmpty() {
+    const scope = enlistmentContainer();
+    if (!scope) return false;
+    const hasRemove = controlsIn(scope).some(control => controlHasLabel(control, 'REMOVE') || controlHasLabel(control, 'CANCEL'));
+    return !hasRemove && enlistmentRows().length === 0;
+  }
+
+  function enlistmentHasCourse(course) {
+    return enlistmentRows().some(row => rowMatchesCourse(row, course));
   }
 
   function hasEnrollmentSection() {
-    if (document.querySelector?.('#active-enlistment, #active-enlistments')) return true;
-    return [...(document.querySelectorAll?.('h1,h2,h3,h4,h5,h6,[role="heading"]') || [])]
-      .some(node => visible(node) && buttonText(node) === 'ACTIVE ENLISTMENT');
+    return Boolean(findExactText('ACTIVE ENLISTMENT') || document.querySelector?.('#active-enlistment, #active-enlistments'));
   }
 
   function findRowButton(row, label) {
-    return [...(row?.querySelectorAll?.('button,a') || [])].find(button => buttonText(button) === label);
+    return [...(row?.querySelectorAll?.(CONTROL_SELECTOR) || [])].find(button => controlHasLabel(button, label));
   }
 
-  async function removeExistingBookmarks(state) {
-    const maxActions = 60;
-    for (let action = 0; action < maxActions; action++) {
-      const rows = enrollmentRows();
-      const bookmarked = rows.find(row => /\bBOOKMARKED\b/.test(normalizeText(row.textContent)));
-      if (!bookmarked) {
-        const enlisted = rows.find(row => /\b(ENLISTED|ENROLLED)\b/.test(normalizeText(row.textContent)));
-        if (enlisted) {
-          const cancel = findRowButton(enlisted, 'CANCEL');
-          if (!cancel || cancel.disabled) {
-            throw new Error('AMIS has an enlisted course that cannot currently be cancelled. It was not changed.');
-          }
-          cancel.click();
-          await setApplyState({ ...state, status: 'awaiting-amis-cancellation-confirmation', updatedAt: Date.now() });
-          await waitUntil(() => !enlisted.isConnected || !/\b(ENLISTED|ENROLLED)\b/.test(normalizeText(enlisted.textContent)), {
-            timeout: 120000, description: 'your confirmation of the AMIS cancellation',
-          });
-          state.completedRemovals = (state.completedRemovals || 0) + 1;
-          await setApplyState({ ...state, status: 'removing', updatedAt: Date.now() });
-          await pause(500);
-          continue;
-        }
-        const finalized = rows.some(row => /\bFINALIZED\b/.test(normalizeText(row.textContent)));
-        if (finalized) {
-          throw new Error('AMIS has finalized courses that cannot be replaced automatically. They were not changed.');
-        }
-        return;
+  function actionConfirmationDialogs(action) {
+    const dialogs = [...(document.querySelectorAll?.('dialog[open],[role="dialog"],[aria-modal="true"],.modal.show,div') || [])]
+      .filter(dialog => visible(dialog) && !dialog.hasAttribute?.('data-gradesim-apply-overlay'));
+    return dialogs.filter(dialog => {
+      const text = buttonText(dialog);
+      if (!text || text.length > 240) return false;
+      if (!/\b(COURSE|CLASS|BOOKMARK|SECTION|ENLIST)\b/.test(text)) return false;
+      const matchesAction = action === 'remove' ? /\b(REMOVE|DELETE|DROP)\b/.test(text) : /\b(ADD|BOOKMARK)\b/.test(text);
+      return matchesAction && controlsIn(dialog).some(control => /^(REMOVE|DELETE|YES|CONFIRM|OK|ADD)\b/.test(buttonText(control)));
+    });
+  }
+
+  async function acceptAmisConfirmation(action) {
+    await pause(150);
+    for (const dialog of actionConfirmationDialogs(action)) {
+      const accepted = [...(dialog.querySelectorAll?.(CONTROL_SELECTOR) || [])]
+        .find(control => {
+          const label = buttonText(control);
+          const isConfirm = action === 'remove'
+            ? /^(REMOVE|DELETE|YES|CONFIRM|OK)\b/.test(label)
+            : /^(ADD|YES|CONFIRM|OK)\b/.test(label);
+          return isConfirm && !control.disabled;
+        });
+      if (!accepted) continue;
+      accepted.click();
+      await pause(150);
+    }
+  }
+
+  function pressKey(control, key = 'Enter') {
+    try { control.focus?.(); } catch { /* Continue with synthetic key events. */ }
+    const keyCode = key === ' ' ? 32 : 13;
+    for (const type of ['keydown', 'keypress', 'keyup']) {
+      try {
+        control.dispatchEvent(new KeyboardEvent(type, {
+          key, code: key === ' ' ? 'Space' : 'Enter', bubbles: true, cancelable: true,
+          keyCode, which: keyCode,
+        }));
+      } catch {
+        control.dispatchEvent(new Event(type, { bubbles: true, cancelable: true }));
       }
-      const remove = findRowButton(bookmarked, 'REMOVE');
-      if (!remove || remove.disabled) throw new Error('Could not safely locate an enabled Remove button for a bookmarked course.');
-      remove.click();
-      await waitUntil(() => !bookmarked.isConnected || !/\bBOOKMARKED\b/.test(normalizeText(bookmarked.textContent)), {
-        timeout: 20000, description: 'the bookmarked course removal to settle',
-      });
-      await pause(350);
+    }
+  }
+
+  async function waitForStep(check, timeout = 1000, interval = 100) {
+    const started = Date.now();
+    while (Date.now() - started < timeout) {
+      try { if (check()) return true; } catch { /* Wait for the DOM to settle. */ }
+      await pause(interval);
+    }
+    return false;
+  }
+
+  function enableBookmarkedRemove(control, row) {
+    if (!control || !row || !/\bBOOKMARKED\b/.test(normalizeText(row.textContent))) return false;
+    if (control.closest?.('fieldset:disabled,[inert]')) return false;
+    control.disabled = false;
+    control.removeAttribute?.('disabled');
+    control.removeAttribute?.('aria-disabled');
+    control.classList?.remove('disabled', 'is-disabled', 'pointer-events-none', 'cursor-not-allowed');
+    if (control.style) control.style.pointerEvents = 'auto';
+    control.tabIndex = 0;
+    return !isDisabledControl(control);
+  }
+
+  async function removeExistingCourses(state) {
+    const maxRemovals = 100;
+    for (let attempt = 0; attempt < maxRemovals; attempt++) {
+      if (enlistmentIsEmpty()) return;
+      const scope = enlistmentContainer();
+      const rows = enlistmentRows();
+      const removalControls = controlsIn(scope).filter(control =>
+        controlHasLabel(control, 'REMOVE') || controlHasLabel(control, 'CANCEL'));
+      const row = rows.find(candidate => findRowButton(candidate, 'REMOVE') || findRowButton(candidate, 'CANCEL'))
+        || (removalControls.length === 1 && /\bBOOKMARKED\b/.test(normalizeText(scope?.textContent)) ? scope : null);
+      const remove = (row && (findRowButton(row, 'REMOVE') || findRowButton(row, 'CANCEL')))
+        || enlistmentAction('REMOVE') || enlistmentAction('CANCEL');
+      if (!remove) {
+        const disabled = controlsIn(scope).filter(control =>
+          controlHasLabel(control, 'REMOVE') && isDisabledControl(control)).length;
+        throw new Error(disabled
+          ? `AMIS still has ${disabled} disabled Remove control(s); no bookmarked row could be safely identified.`
+          : 'AMIS still has courses in Active Enlistment, but no Remove control was found in #active-enlistment.');
+      }
+      if (isDisabledControl(remove)) {
+        await waitForStep(() => !isDisabledControl(remove) || remove.isConnected === false, 1200);
+        if (remove.isConnected === false) continue;
+        if (isDisabledControl(remove) && !enableBookmarkedRemove(remove, row)) {
+          throw new Error('AMIS has a disabled Remove control that is not a safely identified bookmarked course.');
+        }
+      }
+      const beforeRows = enlistmentRows();
+      const beforeControls = controlsIn(scope).filter(control =>
+        controlHasLabel(control, 'REMOVE') || controlHasLabel(control, 'CANCEL')).length;
+      const identity = row ? enrollmentCourseIdentity(row) : '';
+      const removed = () => {
+        const currentRows = enlistmentRows();
+        const currentControls = controlsIn(enlistmentContainer()).filter(control =>
+          controlHasLabel(control, 'REMOVE') || controlHasLabel(control, 'CANCEL')).length;
+        return currentControls < beforeControls
+          || (identity && !currentRows.some(candidate => enrollmentCourseIdentity(candidate) === identity))
+          || currentRows.length < beforeRows.length;
+      };
+      let completed = false;
+      for (let clickAttempt = 0; clickAttempt < 3 && !completed; clickAttempt++) {
+        const currentRows = enlistmentRows();
+        const currentRow = (identity && currentRows.find(candidate => enrollmentCourseIdentity(candidate) === identity))
+          || currentRows[0]
+          || row;
+        const currentRemove = (currentRow && (findRowButton(currentRow, 'REMOVE') || findRowButton(currentRow, 'CANCEL')))
+          || enlistmentAction('REMOVE') || enlistmentAction('CANCEL');
+        if (!currentRemove) break;
+        if (isDisabledControl(currentRemove)) {
+          await waitForStep(() => !isDisabledControl(currentRemove) || currentRemove.isConnected === false, 800);
+          if (currentRemove.isConnected === false) continue;
+          if (!enableBookmarkedRemove(currentRemove, currentRow)) break;
+        }
+        pressKey(currentRemove);
+        let moved = await waitForStep(() => actionConfirmationDialogs('remove').length > 0 || removed(), 700);
+        if (!moved) {
+          try {
+            await activateDomControl(currentRemove, () => actionConfirmationDialogs('remove').length > 0 || removed(), {
+              timeout: 7000,
+              description: 'AMIS to respond to Remove',
+              fallbackDelay: 900,
+              watch: currentRow || scope || currentRemove.parentElement,
+            });
+          } catch { /* Retry only after checking whether AMIS changed the course state. */ }
+        }
+        if (actionConfirmationDialogs('remove').length) await acceptAmisConfirmation('remove');
+        completed = await waitForStep(removed, 5000);
+        if (!completed) await pause(300);
+      }
+      if (!completed) {
+        throw new Error(`AMIS did not remove the course after 3 verified attempts: ${normalizeText(row?.textContent || 'Remove control').slice(0, 60)}.`);
+      }
       state.completedRemovals = (state.completedRemovals || 0) + 1;
       await setApplyState({ ...state, status: 'removing', updatedAt: Date.now() });
+      await pause(350);
     }
-    throw new Error('AMIS still shows bookmarked courses after the safe removal limit.');
+    throw new Error('AMIS did not finish removing courses after 100 verified attempts.');
+  }
+
+  function filterPanel() {
+    const dialog = [...(document.querySelectorAll?.('[role="dialog"][aria-modal="true"],dialog[open]') || [])]
+      .find(node => visible(node) && /\bFILTER\b/.test(buttonText(node))
+        && controlsIn(node).some(control => buttonText(control).includes('APPLY FILTER')));
+    if (dialog) return dialog;
+    const apply = controlsIn(document).find(control => buttonText(control).includes('APPLY FILTER'));
+    if (!apply) return null;
+    let node = apply.parentElement;
+    for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
+      const text = normalizeText(node.textContent);
+      if (text.includes('COURSE CODE') && /\bSECTION\b/.test(text) && !text.includes('SEARCH CLASS')) return node;
+    }
+    return null;
+  }
+
+  function inputForCaption(panel, caption) {
+    const labels = [...(panel.querySelectorAll?.('label,span,div,p,strong') || [])]
+      .filter(el => visible(el) && buttonText(el) === caption);
+    const label = labels.find(el => !labels.some(other => other !== el && el.contains?.(other)));
+    let sibling = label?.nextElementSibling;
+    let siblingInput = null;
+    for (let i = 0; sibling && i < 3 && !siblingInput; i++, sibling = sibling.nextElementSibling) {
+      siblingInput = sibling.matches?.('input,textarea') ? sibling : sibling.querySelector?.('input,textarea');
+    }
+    const fromLabel = label?.querySelector?.('input,textarea') || siblingInput;
+    if (fromLabel && visible(fromLabel)) return fromLabel;
+    return [...(panel.querySelectorAll?.('input') || [])].find(input => visible(input) && normalizeText([
+      input.getAttribute?.('placeholder'), input.getAttribute?.('aria-label'), input.getAttribute?.('name'),
+    ].join(' ')).includes(caption)) || null;
   }
 
   function searchInputs() {
-    const inputs = [...(document.querySelectorAll?.('#active-enlistment ~ * input[type="text"], input[type="text"]') || [])]
-      .filter(input => visible(input) && !input.closest?.('#active-enlistment'));
-    let courseInput = null;
-    let sectionInput = null;
-    for (const input of inputs) {
-      const region = normalizeText([
-        input.getAttribute?.('aria-label'),
-        input.getAttribute?.('placeholder'),
-        input.getAttribute?.('name'),
-        input.closest?.('label')?.textContent,
-        input.parentElement?.textContent,
-        input.parentElement?.parentElement?.textContent,
-      ].filter(Boolean).join(' '));
-      if (!courseInput && /\bCOURSE CODE\b/.test(region)) courseInput = input;
-      if (!sectionInput && /\bSECTION\b/.test(region) && input !== courseInput) sectionInput = input;
-    }
-    const fallbackInputs = courseInput
-      ? [courseInput, sectionInput].filter(Boolean)
-      : inputs.filter(input => !/\b(SEARCH|FILTER)\b/.test(normalizeText(input.getAttribute?.('placeholder'))));
-    return { courseInput, sectionInput, fallbackInputs };
+    const panel = filterPanel();
+    const inputs = [...(panel?.querySelectorAll?.('input') || [])].filter(visible);
+    const courseInput = panel && (inputForCaption(panel, 'COURSE CODE') || inputs[0]);
+    const sectionInput = panel && (inputForCaption(panel, 'SECTION') || inputs.find(input => input !== courseInput));
+    return { courseInput, sectionInput };
   }
 
   async function ensureSearchPanelOpen() {
-    if (searchInputs().fallbackInputs.length) return;
-    const openSearch = [...(document.querySelectorAll?.('button') || [])]
-      .find(button => visible(button) && /^(OPEN )?(FILTER|FILTER\/SEARCH|SEARCH FILTERS?)$/.test(buttonText(button)));
-    if (openSearch) {
-      openSearch.click();
-      await pause(250);
-    }
-    await waitUntil(() => searchInputs().fallbackInputs.length > 0, {
-      timeout: 10000, description: 'the AMIS course search fields',
+    if (filterPanel()) return;
+    const openSearch = controlsIn(document)
+      .find(button => /^(OPEN )?(FILTER|FILTER\/SEARCH|SEARCH FILTERS?)$/.test(buttonText(button)));
+    if (!openSearch) throw new Error('Could not locate AMIS Open Filter/Search.');
+    await activateDomControl(openSearch, () => Boolean(filterPanel()), {
+      timeout: 10000, description: 'the AMIS course filter dialog',
     });
   }
 
   function setTextInput(input, value) {
     if (!input) return;
+    const next = String(value);
     const setter = Object.getOwnPropertyDescriptor(globalThis.HTMLInputElement?.prototype || {}, 'value')?.set;
-    if (setter) setter.call(input, value);
-    else input.value = value;
-    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const write = text => {
+      if (setter) setter.call(input, text);
+      else input.value = text;
+    };
+    input.focus?.();
+    try { write(''); } catch { input.value = ''; }
+    const emit = (inputType, data) => {
+      const Type = globalThis.InputEvent || Event;
+      const init = { bubbles: true };
+      if (globalThis.InputEvent) {
+        init.inputType = inputType;
+        init.data = data;
+      }
+      input.dispatchEvent(new Type('input', init));
+    };
+    emit('deleteContentBackward', '');
+    try { write(next); } catch { input.value = next; }
+    if (input.value !== next) input.value = next;
+    emit('insertText', next);
     input.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  function addResultFor(course) {
+    const specific = course.childSection || course.lectureSection;
+    const rows = [...(document.querySelectorAll?.('tr.transition-all,tr,[role="row"]') || [])].filter(visible);
+    const exactRows = rows.filter(row => rowMatchesCourse(row, course));
+    const sectionRows = exactRows.length ? exactRows : rows.filter(row =>
+      containsWholeValue(enrollmentRowText(row), course.courseCode)
+      && specific && containsWholeSection(enrollmentRowText(row), specific));
+    for (const row of sectionRows) {
+      const byLabel = controlsIn(row).find(control => controlHasLabel(control, 'ADD'));
+      const byObservedAction = [...(row.querySelectorAll?.(
+        'a[href="#active-enlistment"].bg-green-500,a[href="#active-enlistment"],a.bg-green-500,button.bg-green-500',
+      ) || [])].find(visible);
+      const add = byLabel || byObservedAction;
+      if (add) return { add, row };
+    }
+
+    for (const add of controlsIn(document).filter(control => controlHasLabel(control, 'ADD'))) {
+      let node = add.parentElement;
+      for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
+        const text = normalizeText(node.textContent);
+        if (text.includes('ACTIVE ENLISTMENT') && text.includes('SEARCH CLASS')) break;
+        if (rowMatchesCourse(node, course)) return { add, row: node };
+      }
+    }
+    return null;
+  }
+
+  function enableMatchedAdd(control, row, course) {
+    if (!control || !row || !controlHasLabel(control, 'ADD')
+        && !control.matches?.('a[href="#active-enlistment"].bg-green-500,button.bg-green-500')) return false;
+    if (!rowMatchesCourse(row, course)
+        && !(containsWholeValue(enrollmentRowText(row), course.courseCode)
+          && containsWholeSection(enrollmentRowText(row), course.childSection || course.lectureSection))) return false;
+    if (control.closest?.('fieldset:disabled,[inert]')) return false;
+    control.disabled = false;
+    control.removeAttribute?.('disabled');
+    control.removeAttribute?.('aria-disabled');
+    control.classList?.remove('disabled', 'is-disabled', 'pointer-events-none', 'cursor-not-allowed');
+    if (control.style) control.style.pointerEvents = 'auto';
+    return !isDisabledControl(control);
+  }
+
+  function searchSettled(course) {
+    const found = addResultFor(course);
+    if (found) return found;
+    const empty = [...(document.querySelectorAll?.('td,div,p,span') || [])]
+      .some(el => visible(el) && /\bNO (DATA AVAILABLE|RESULTS|MATCHING RECORDS)\b/.test(buttonText(el)));
+    return empty ? { add: null, row: null } : null;
   }
 
   async function filterCourseRows(course) {
     await ensureSearchPanelOpen();
-    const { courseInput, sectionInput, fallbackInputs } = searchInputs();
-    const codeField = courseInput || fallbackInputs[0];
-    const sectionField = sectionInput || fallbackInputs[1];
-    if (!codeField) throw new Error('Could not locate AMIS Course Code search.');
-    setTextInput(codeField, course.courseCode);
-    if (sectionField && course.lectureSection) setTextInput(sectionField, course.lectureSection);
-    const apply = [...(document.querySelectorAll?.('button') || [])]
-      .find(button => buttonText(button).includes('APPLY FILTER') && visible(button));
+    const { courseInput, sectionInput } = searchInputs();
+    if (!courseInput) throw new Error('Could not locate AMIS Course Code search.');
+    const specificSection = course.childSection || course.lectureSection;
+    setTextInput(courseInput, course.courseCode);
+    if (sectionInput && specificSection) setTextInput(sectionInput, specificSection);
+    const apply = controlsIn(filterPanel() || document).find(button => buttonText(button).includes('APPLY FILTER'));
     if (!apply) throw new Error('Could not locate the AMIS Apply Filter button.');
-    apply.click();
-    await pause(600);
-    return waitUntil(() => {
-      const rows = [...(document.querySelectorAll?.('tbody tr') || [])].filter(visible);
-      if (rows.some(row => rowMatchesCourse(row, course))) return rows;
-      if (rows.some(row => /NO (MATCHING )?RECORDS|NO RESULTS/.test(normalizeText(row.textContent)))) return rows;
-      return null;
-    }, { timeout: 20000, description: `search results for ${course.courseCode}` });
+    return activateDomControl(apply, () => searchSettled(course), {
+      timeout: 20000,
+      description: `search results for ${course.courseCode} ${specificSection || ''}`,
+      watch: document.querySelector?.('table') || document.body,
+    });
+  }
+
+  function containsWholeValue(text, value) {
+    const escaped = String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    return new RegExp(`(^|[^A-Z0-9])${escaped}(?=$|[^A-Z0-9])`, 'i').test(text);
+  }
+
+  function containsWholeSection(text, value) {
+    const escaped = String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    return new RegExp(`(^|[^A-Z0-9-])${escaped}(?=$|[\\s,;()/:])`, 'i').test(text);
+  }
+
+  function enrollmentRowText(row) {
+    const selects = [...(row?.querySelectorAll?.('select') || [])];
+    const clone = selects.length ? row.cloneNode?.(true) : null;
+    if (clone) clone.querySelectorAll?.('select').forEach(select => select.remove());
+    const selected = selects.map(select => {
+      const option = select.selectedOptions?.[0] || select.options?.[select.selectedIndex];
+      return option?.textContent || select.value || '';
+    });
+    return normalizeText(`${clone?.textContent ?? row?.textContent ?? ''} ${selected.join(' ')}`);
+  }
+
+  function enrollmentCourseIdentity(row) {
+    const text = enrollmentRowText(row);
+    const course = text.match(/\b[A-Z][A-Z0-9&-]*(?:\s+[A-Z0-9&-]+)*\s+\d{1,3}[A-Z]?\b/)?.[0] || '';
+    const selected = [...(row?.querySelectorAll?.('select') || [])].map(select => {
+      const option = select.selectedOptions?.[0] || select.options?.[select.selectedIndex];
+      return normalizeText(option?.textContent || select.value || '');
+    });
+    return `${course}|${selected.join('|')}`;
   }
 
   function rowMatchesCourse(row, course) {
-    const text = normalizeText(row.textContent);
-    if (!text.includes(course.courseCode)) return false;
-    const targets = [course.lectureSection, course.childSection].filter(Boolean);
-    return targets.length > 0 && targets.every(section => text.includes(section));
+    const text = enrollmentRowText(row);
+    if (!containsWholeValue(text, course.courseCode)) return false;
+    const targets = [...new Set([course.lectureSection, course.childSection, ...(course.sections || [])].filter(Boolean))];
+    return targets.length > 0 && targets.every(section => containsWholeSection(text, section));
   }
 
   async function addPlannedCourses(state) {
     const courses = normalizePlannedCourses(state.courses);
-    for (const course of courses) {
-      const rows = await filterCourseRows(course);
-      const candidate = rows.find(row => rowMatchesCourse(row, course));
-      if (!candidate) {
-        throw new Error(`AMIS did not show an offering matching ${course.courseCode} ${course.sections.join(' / ')}.`);
+    const queue = Array.isArray(state.pendingCourses)
+      ? state.pendingCourses.map(item => normalizePlannedCourses([item])[0]).filter(Boolean)
+      : courses.slice();
+    state.pendingCourses = queue;
+    while (queue.length) {
+      const course = queue[0];
+      const alreadyAdded = enlistmentHasCourse(course);
+      if (alreadyAdded) {
+        queue.shift();
+        state.pendingCourses = queue;
+        state.completedAdditions = (state.completedAdditions || 0) + 1;
+        await setApplyState({ ...state, status: 'adding', pendingCourses: queue.slice(), updatedAt: Date.now() });
+        continue;
       }
-      const add = [...(candidate.querySelectorAll?.('a,button') || [])]
-        .find(control => buttonText(control) === 'ADD' && visible(control));
-      if (!add) throw new Error(`Could not locate the Add control for ${course.courseCode}.`);
-      add.click();
-      await waitUntil(() => enrollmentRows().some(row => {
-        const text = normalizeText(row.textContent);
-        return text.includes(course.courseCode) && /\bBOOKMARKED\b/.test(text);
-      }), { timeout: 20000, description: `AMIS to bookmark ${course.courseCode}` });
+      let verified = false;
+      for (let clickAttempt = 0; clickAttempt < 3 && !verified; clickAttempt++) {
+        if (enlistmentHasCourse(course)) {
+          verified = true;
+          break;
+        }
+        const result = await filterCourseRows(course);
+        const add = result?.add;
+        if (!add) {
+          if (clickAttempt < 2) {
+            await pause(500);
+            continue;
+          }
+          throw new Error(`AMIS did not expose a matching Add control for ${course.courseCode} ${course.sections.join(' / ')}.`);
+        }
+        if (isDisabledControl(add) && !enableMatchedAdd(add, result.row, course)) {
+          if (clickAttempt < 2) {
+            await pause(500);
+            continue;
+          }
+          throw new Error(`AMIS Add control remained disabled for ${course.courseCode} ${course.sections.join(' / ')}.`);
+        }
+        try {
+          await activateDomControl(add, () => actionConfirmationDialogs('add').length > 0
+            || enlistmentHasCourse(course), {
+            timeout: 8000,
+            description: `AMIS to respond to Add for ${course.courseCode} ${course.sections.join(' / ')}`,
+            fallbackDelay: 1000,
+            watch: enlistmentContainer() || add.parentElement,
+          });
+        } catch { /* Re-search and retry only after checking the enlistment state. */ }
+        await acceptAmisConfirmation('add');
+        verified = await waitForStep(() => enlistmentHasCourse(course), 6000);
+        if (!verified) await pause(400);
+      }
+      if (!verified) {
+        throw new Error(`AMIS did not verify ${course.courseCode} ${course.sections.join(' / ')} in Active Enlistment after 3 attempts.`);
+      }
+      queue.shift();
+      state.pendingCourses = queue;
       state.completedAdditions = (state.completedAdditions || 0) + 1;
-      await setApplyState({ ...state, status: 'adding', updatedAt: Date.now() });
+      await setApplyState({ ...state, status: 'adding', pendingCourses: queue.slice(), updatedAt: Date.now() });
       await pause(350);
     }
   }
 
   async function completeApplySchedule(state) {
+    if (state.pendingCourses?.length) throw new Error('AMIS still has courses waiting to be added.');
+    const missing = (state.courses || []).filter(course => !enlistmentHasCourse(course));
+    if (missing.length) {
+      throw new Error(`Could not verify these courses in Active Enlistment: ${missing.map(course => `${course.courseCode} ${course.sections.join(' / ')}`).join(', ')}.`);
+    }
     applyRunning = false;
     await chrome.storage.local.remove(APPLY_STORAGE_KEY);
     applyState = null;
@@ -421,7 +816,10 @@
     const message = error instanceof Error ? error.message : 'Schedule application failed. Check AMIS and try again.';
     const recoverable = { ...state, active: false, status: 'failed', message, updatedAt: Date.now() };
     applyState = recoverable;
-    await chrome.storage.local.set({ [APPLY_STORAGE_KEY]: recoverable });
+    await chrome.storage.local.set({
+      [APPLY_STORAGE_KEY]: recoverable,
+      [APPLY_NOTICE_KEY]: { message, error: true, at: Date.now() },
+    });
     showApplyOverlay(false);
     showApplyNotice(message, true);
   }
@@ -433,6 +831,8 @@
     const state = {
       ...rawState,
       courses,
+      pendingCourses: courses.map(course => ({ ...course, sections: [...course.sections] })),
+      removalsComplete: false,
       active: true,
       status: 'waiting-for-enrollment',
       term: Number(rawState?.term) || null,
@@ -461,8 +861,14 @@
       });
       const latest = (await chrome.storage.local.get(APPLY_STORAGE_KEY))[APPLY_STORAGE_KEY] || state;
       progress = latest;
-      await setApplyState({ ...latest, status: 'removing', updatedAt: Date.now() });
-      await removeExistingBookmarks(latest);
+      if (!latest.removalsComplete) {
+        await setApplyState({ ...latest, status: 'removing', updatedAt: Date.now() });
+        await removeExistingCourses(latest);
+        latest.removalsComplete = true;
+        latest.pendingCourses = normalizePlannedCourses(latest.courses);
+        latest.status = 'adding';
+        await setApplyState({ ...latest, pendingCourses: latest.pendingCourses.map(course => ({ ...course, sections: [...course.sections] })), updatedAt: Date.now() });
+      }
       await addPlannedCourses(latest);
       await completeApplySchedule(latest);
     } catch (error) {

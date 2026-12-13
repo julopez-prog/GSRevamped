@@ -1,8 +1,16 @@
 # Changelog
 
-## 2.3.0 (2026-12-13)
+## 2.4.2 (2026-12-13)
 
-- Apply a planned schedule to AMIS after confirmation, with a blocking progress overlay and safe course removal/addition.
+- Retry and verify disabled bookmarked-course removals, resolve row-level green Add controls, and avoid rejecting schedules when AMIS time metadata is incomplete.
+
+## 2.4.1 (2026-12-13)
+
+- Match AMIS Active Enlistment, Filter, and Add controls when applying a planner schedule.
+
+## 2.4.0 (2026-12-13)
+
+- Validate schedule conflicts before applying, and verify complete DOM removal and section-specific additions.
 
 ## 2.2.9 (2026-12-11)
 

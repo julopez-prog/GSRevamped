@@ -54,6 +54,41 @@ async function page(pages, tokenChange = false) {
   assert(sent.includes('7:00AM') && sent.includes('"A-1L"') && sent.includes('"LEC"'));
   assert(!/SYNTHETIC|private-user-id|faculties/.test(sent), 'offerings carry no faculty data');
 
+  const scheduleRows = [
+    { course: { course_code: 'CMSC 12' }, section: 'A', term_id: 1262,
+      class_dates: [{ date: 'M', start_time: '09:00 AM', end_time: '10:00 AM' }] },
+    { course: { course_code: 'CMSC 12' }, section: 'A-1L', term_id: 1262,
+      class_dates: [{ date: 'TTh', start_time: '01:00PM', end_time: '03:00PM' }],
+      parent: { section: 'A', term_id: 1262, class_dates: [{ date: 'M', start_time: '09:00 AM', end_time: '10:00 AM' }] } },
+    { course: { course_code: 'CMSC 23' }, section: 'B', term_id: 1262,
+      class_dates: [{ date: 'Monday', start_time: '09:30 AM', end_time: '10:30 AM' }] },
+  ];
+  const conflictCheck = p.data.scheduleConflicts([
+    { courseCode: 'CMSC 12', sections: ['A', 'A-1L'] },
+    { courseCode: 'CMSC 23', sections: ['B'] },
+  ], scheduleRows, 1262);
+  assert.strictEqual(conflictCheck.missing.length, 0);
+  assert.strictEqual(conflictCheck.conflicts.length, 1);
+  assert.deepStrictEqual([...conflictCheck.conflicts[0].days], ['M']);
+  assert.deepStrictEqual([...p.data.scheduleConflicts([
+    { courseCode: 'CMSC 12', sections: ['A', 'A-1L'] },
+  ], scheduleRows, 1262).conflicts], []);
+  assert.strictEqual(p.data.scheduleConflicts([
+    { courseCode: 'CMSC 40', sections: ['C'] },
+  ], scheduleRows, 1262).missing.length, 1, 'unknown section timings fail validation');
+  assert.deepStrictEqual([...p.data.meetingsFromText('HEL2 M 09:00 AM - 12:00 PM')].map(meeting =>
+    `${meeting.date}:${meeting.start_time}-${meeting.end_time}`), ['M:09:00 AM-12:00 PM']);
+  const parsedTextMeeting = p.data.scheduleConflicts([
+    { courseCode: 'NSTP 1', sections: ['HEL2'] },
+    { courseCode: 'PI 10', sections: ['E1'] },
+  ], [
+    { course: { course_code: 'NSTP 1' }, section: 'HEL2', term_id: 1262,
+      class_dates: p.data.meetingsFromText('HEL2 M 09:00 AM - 12:00 PM') },
+    { course: { course_code: 'PI 10' }, section: 'E1', term_id: 1262,
+      class_dates: p.data.meetingsFromText('E1 T 09:00 AM - 12:00 PM') },
+  ], 1262);
+  assert.strictEqual(parsedTextMeeting.conflicts.length, 0, 'non-overlapping text-derived times are accepted');
+
   p = await page([[row], null]);
   assert.strictEqual((await p.refresh(1262)).ok, false);
   assert.strictEqual(p.store.amisInstructors, undefined);
@@ -124,6 +159,12 @@ async function page(pages, tokenChange = false) {
   for (const name of ['amis-planner', 'background', 'bridge']) {
     assert(!/\b(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(source(name)), `${name}.js must not use innerHTML/outerHTML/insertAdjacentHTML`);
   }
+  const applyAutomation = source('amis-planner');
+  assert(/function pressKey\(/.test(applyAutomation), 'Remove controls use the keyboard event fallback');
+  assert(/enableBookmarkedRemove/.test(applyAutomation), 'disabled Remove controls are handled for bookmarked rows');
+  assert(/const maxRemovals = 100/.test(applyAutomation), 'removal processing has a finite retry bound');
+  assert(!/while\s*\(\s*true\s*\)/.test(applyAutomation), 'AMIS automation must not use an unbounded busy loop');
+  assert(!/enlist(?:Button)?\.click\(/i.test(applyAutomation), 'planned courses must never be added using Enlist');
 
   // Unified dialog tabs, memory, lazy mounting, and bidirectional handoff.
   async function mountDialog(initialStore = {}) {
