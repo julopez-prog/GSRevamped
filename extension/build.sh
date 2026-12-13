@@ -28,6 +28,7 @@ build_target() {
   cp "$SRC_DIR"/popup.js "$SRC_DIR"/popup.css "$SRC_DIR"/popup.html \
      "$SRC_DIR"/content.js "$SRC_DIR"/background.js "$SRC_DIR"/bridge.js \
      "$SRC_DIR"/amis-data.js "$SRC_DIR"/amis-planner.js "$SRC_DIR"/room-tba.js \
+     "$SRC_DIR"/planner-schedule.js \
      "$SRC_DIR"/curriculum.js "$SRC_DIR"/requirements.js "$SRC_DIR"/catalog.js \
      "$SRC_DIR"/scheduler.js "$SRC_DIR"/components.js "$out/"
 

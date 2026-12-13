@@ -12,6 +12,7 @@ Org-wide agent defaults are in [room-tba/AGENTS.md](https://github.com/uplbtools
 | Build all browsers | `extension/build.sh` |
 | Per-browser manifests | `extension/manifests/` |
 | Web app | [uplbtools/gradesim-website](https://github.com/uplbtools/gradesim-website), live at <https://gradesim.uplb.tools> |
+| Planner curriculum picker and generated schedules | [extension/docs/planner-schedule.md](extension/docs/planner-schedule.md) |
 | Store listings | README |
 
 ## Stack

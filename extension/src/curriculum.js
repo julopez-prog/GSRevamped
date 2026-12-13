@@ -17779,6 +17779,10 @@ function getProgramDataQuality(programCode) {
 // For backwards compatibility
 const BSCS_CURRICULUM = UPLB_PROGRAMS["BSCS"];
 
+// Content scripts (Class Planner) read the program database through the
+// isolated world, so expose it on the global object as well.
+if (typeof globalThis === 'object') globalThis.UPLB_PROGRAMS = UPLB_PROGRAMS;
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     UPLB_PROGRAMS,

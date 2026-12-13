@@ -1,5 +1,298 @@
 # Changelog
 
+## 2.37.0 (2026-12-14)
+
+- **AMIS class refresh no longer blocks the page.** The AMIS class list is about 13,000 rows and several megabytes. Fetching, `JSON.parse` and compacting it in the content script froze the AMIS page for roughly ten seconds. Those steps now run in the background service worker; the AMIS page only supplies its token and session id. `background.js` loads `amis-data.js` with `importScripts`, and the Firefox background script loads it before `background.js`.
+- **Pages are fetched in parallel.** Remaining pages are fetched four at a time instead of sleeping 400 ms between each page. Simultaneous refreshes for the same term share one in-flight fetch, so several AMIS tabs do not duplicate the download.
+- The automatic refresh waits for the page's load/idle window and skips while a schedule application is active, so it does not compete with AMIS's own boot requests or the Apply automation.
+- **Opening the Class schedule tab no longer refetches.** Switching tabs and the frame-ready event use the cached list; one post per `fetchedAt` is sent to Room TBA.
+- **The planner refresh button returns immediately when a cache exists.** It sends `wait: false`, reports progress through the small `amisClassRefresh` key, and updates the status text when the background result arrives. With no cache it still waits for the result so Create a Schedule has classes.
+- **The refresh is cancellable.** A newer term or a login/logout aborts the old fetch. A failed refresh keeps the last good cache, and the AMIS token is never persisted.
+- Removed unused per-row class sizes from the stored offerings to reduce storage size.
+- Added background regression tests for page fetching, compact mapping, privacy, token reuse, in-flight deduplication, early return, cache preservation on 401, and logout clearing.
+
+## 2.36.0 (2026-12-14)
+
+- **AMIS refreshes its class list on every full tab load.** Reloading AMIS, opening a newly created AMIS tab, or logging in now fetches the active term’s classes by default. The one-hour freshness skip and the planner-requested-term skip were removed. The log says `trigger: 'amis-tab-load'`.
+- **A failed refresh no longer wipes the cache.** `fetchInstructors` used to remove `amisInstructors` before its first page request; a network error or 401 left the planner with zero classes. The cache is now replaced only after every page succeeds. The 401 path also preserves the last good cache.
+- Logging in triggers the default refresh; logging out clears the cache.
+- Added regression assertions for the every-load trigger, cache preservation, and login refresh.
+
+## 2.35.0 (2026-12-14)
+
+- **AMIS Apply accepts course codes with periods.** `background.js` validated course codes with `/^[A-Z0-9][A-Z0-9 -]{0,31}$/`, so a valid code such as `ENSC 10.1` (BS Industrial Engineering) rejected the entire payload with “The planner schedule is empty or has invalid course selections.” even though the plan was complete and overlap-free. The course-code and section validators now allow `.`.
+- Added a background regression test: an Apply payload containing `ENSC 10.1` and `IE 151` is accepted, stored as the apply state, and opens AMIS enrollment.
+
+## 2.34.0 (2026-12-14)
+
+- **Embedded parent lectures are expanded before grouping.** AMIS often returns a lab/recit row with its lecture only inside the `parent` field and no separate lecture row. The engine previously saw a lab-only subject, so the plan contained labs but the lectures disappeared from the grid. `withEmbeddedParents` now adds those parent rows with the inherited course, section, type, room and `class_dates` before `sectionChoices` runs. This applies to the engine, the fallback plan writer, `pickFittingSection`, the pills and the repairs.
+- Added a regression test for a `CMSC 100 U-1L` row whose only lecture is the embedded `U` parent.
+
+## 2.33.0 (2026-12-14)
+
+- **Local schedule repair:** after the search picks a leaf, if it still has an avoidable overlap (for example CMSC 57 S’s TTh 7–8 lecture against ARTS 1 S1), the chosen placement is moved to a fitting section/alternative. The lecture+lab unit’s full meeting list is used, and codes already used by another slot are not duplicated.
+- **Plan-level repair after the automatic add:** the extension validates the planner’s actual stored times and, on a conflict, switches the conflicting course to a section that fits every other planned course. This catches both a rare missed clean leaf and a difference between the AMIS cache and the planner’s displayed times. Every conflict pair and both sides are tried, so majors, HK and NSTP are repaired too; the busy set excludes only the unit being replaced, keeping other HK 12 activities protected. If no fitting section exists, the conflict is left visible rather than hidden.
+- **Strict fitting mode:** the repair never falls back to an overlapping section. The normal pill path keeps the existing behavior.
+- The generated list and saved schedule are refreshed from the repaired plan, and the status reports how many conflicts were resolved.
+
+## 2.32.0 (2026-12-14)
+
+- **Lecture+lab conjunctions:** a chosen child offering is always the parent lecture plus exactly one child. The parent's own lab is no longer pulled into every child alternative, and a parent section that itself carries a lab is kept as its own offering. The lecture is part of the busy/conflict set in the lookahead, tree, and conflict checks.
+- **Same-unit rules:** a lecture and its own child are one unit and do not count as two overlapping subjects; two different child alternatives of the same lecture are still checked and conflict if they overlap.
+- **Apply false positives:** planned courses now come from the stored plan, not every `[data-amis-instructor]` span (which includes course search results). Apply validation uses only the plan's own schedule strings, in the format the planner accepts; live-cache and DOM-derived times are excluded. A lecture/lab pair is skipped, but real cross-subject overlaps are still reported.
+- Added regression tests for a parent lecture with its own lab plus a child alternative, four lab alternatives, two competing alternatives, and plan-only Apply validation.
+
+## 2.31.0 (2026-12-14)
+
+- **Classes are filtered to the planner's term.** The AMIS cache can belong to the
+  other semester (the AMIS page auto-refreshes its own active term). The old
+  engine used every cached row, which put first-semester sections into a
+  second-semester plan: missing majors, wrong labs, and presses the planner
+  could not find. Generation now uses only rows whose `term_id` matches the
+  planner term and requests a refresh for that term when none match.
+- **One lecture plus one chosen lab/recit alternative.** CMSC 57 has A-1L…A-4L, CMSC 21 has AB-1L…AB-5L; the old grouping put every alternative into one offering, so the grid drew the lab four or five times and the course occupied all those slots. Each alternative is now its own choice, so exactly one lab is placed.
+- **Add targets the lab row.** A lecture with lab alternatives has no lecture-only search row; the generated list and the automatic Add now press the chosen child section. The list also displays that child (e.g. `CMSC 57 A-3L`) while still merging it with its lecture.
+- **Randomised output.** Generation chooses uniformly among the diverse clean finalists instead of always taking the single best score. Live 1st Year 2nd Sem and 3rd Year 2nd Sem runs produced three different clean schedules with all subjects and one lab each.
+- **Stale list cleared.** Changing the programme or year/semester clears the last-generated list, so its Add buttons cannot inject a different group's subjects into the current plan.
+- Recit units are canonicalised (`AB1R` → `AB`), so a recit and its lecture merge in the list and are not compared as two overlapping subjects.
+- Live verification for term 1262: 1st Year 2nd Sem and 3rd Year 2nd Sem place every subject with `partial: false`, `overlaps: 0`, and exactly one lab per course.
+
+## 2.30.0 (2026-12-14)
+
+- **HK 12 / NSTP adds no longer trigger a needless reload.** The search now inspects every activity card (not the first eight), matches the activity title loosely, and checks the plan by offering unit before pressing. If the section is already in the plan, the press is skipped instead of writing a fallback plan and reloading.
+- A fallback reload now preserves the chosen programme and year/semester; a fresh tab or a normal user reload still starts on **Pick a Program**.
+- **Labs and recits belong to their lecture.** AMIS rows without a `parent` are grouped by section pattern (`A-1L`, `AB3L`, `AB1R`) exactly as the planner does, so their meeting times are part of the schedule. TBA components are kept as unscheduled instead of rejecting the whole offering.
+- Generated list rows merge lecture and lab into one offering row; Add presses once per unit.
+- **Overlap policy:** conflict-free methods run first, including the tree search. Overlapping leaves are kept only in the final fallback, so a clean schedule is chosen whenever one exists and overlaps appear only when every arrangement needs one. Unavoidable overlaps are reported in the same six-second bottom-left message.
+- **False overlap messages:** a lecture and its own lab/recit are no longer compared as two subjects; TBA rows are not treated as missing AMIS data; the rectangle/right-panel overlap heuristic was removed. Apply validation now relies on parsed meeting times and the planner's own conflict badge.
+- Added BS Accountancy 2nd Year 2nd Sem regression tests with the real section times, plus lab, TBA, and HK 12 unit tests.
+
+## 2.29.0 (2026-12-14)
+
+- **Create a Schedule** now asks first: **New plan tab**, **Replace this tab**, or **Cancel**. New plan tab presses the planner's own New plan control; Replace presses its Remove controls (with the section toggle as a fallback); Cancel changes nothing.
+- The guaranteed-render plan write now targets the chosen plan id, so it never creates an unexpected second tab.
+- Courses with no live section are listed in a six-second bottom-left message. The message is saved with the generated schedule so it still appears after the one-time reload.
+- The Create button is disabled while a generation runs, and a second press is ignored. The planner's plan tabs are locked during preparation and generation so the Add presses cannot land in a different tab.
+- Extracted the planner row finder so Add and Remove use the same `.section-row__toggle` path.
+- The prompt is a labelled dialog with Escape and backdrop-to-cancel.
+- Update the planner scheduling documentation for the prompt, plan targeting, and missing-course message.
+
+## 2.28.0 (2026-12-14)
+
+- Recommended-section Add now clicks the planner's real control: `#planner-course-search` → `.course-item__header` → `.section-row__toggle`. The old code clicked a section row and then fired two click events on its Add button, which added and immediately removed the section. Success is read from the control's own `aria-pressed` state.
+- Write plans in the planner's exact schema: `{ v: 1, plans, activePlanIdByTerm }` with `schedule` as an array of single-meeting strings. The planner drops any section whose `schedule` is a bare string, which is why written plans never rendered.
+- Create the plan for the term when the planner has none; drop stale entries written by the old broken schema; set `active-term-id` so the hydrated grid shows that term.
+- If a press cannot be completed, write the whole plan and reload the planner once (throttled to one reload per 15 seconds) so its store hydrates the sections.
+- Expire abandoned AMIS apply locks after three minutes without a heartbeat. The AMIS apply writes `amisApplyHeartbeat` every five seconds; the planner clears the red overlay and re-enables its controls when the heartbeat stops. AMIS also refuses to resume a stale apply. The overlay itself has an **Unlock the planner** button for an AMIS tab that was closed or never opened.
+- Wait for the initial class-cache read before asking AMIS for a refresh, so a fast press no longer reports `liveClasses: 0` while the cache is already there.
+- Stop running the 309-group curriculum self-test automatically on every planner load. It is now diagnostics-only through the existing `GRADESIM_SELFTEST` bridge, removing a load-time freeze and a noisy console line.
+- Remove the dead random UI-first path and the old page-wide section heuristics.
+
+## 2.27.0 (2026-12-13)
+
+- Recommended-section adds now confirm a press the same way a normal add does: the grid's block count must rise after the section row or Add control is pressed. The `Sections (N)` check is gone, since it is hidden in narrow layouts and falsely reported success.
+- Removed the storage write that the planner never read, so a recommended add reports only what the planner really accepted.
+
+## 2.26.0 (2026-12-13)
+
+- Expand the planner's "N sections" label inside a course card before searching for section rows. Sections are hidden behind that control, which is why every press reported `section-not-listed`.
+- Retry failed sections up to three passes with a randomized order each pass, starting from whichever subject still needs a slot.
+- Shorten the status text after generation: `N sections ready.` instead of the long method and score summary.
+
+## 2.25.0 (2026-12-13)
+
+- Search results fall back to a page-wide scan when the planner filters a full-width list instead of showing suggestions under the input. This fixes `no-search-result`.
+- Section rows are matched by course code plus section token anywhere on the page, no `LEC`/`LAB` label required. Section `<select>` controls inside a card are also set. This targets `section-not-listed`.
+- Each generated row now has an **Add** button that presses the planner for that one section, so the press flow can be retried per subject.
+
+## 2.24.0 (2026-12-13)
+
+- Stop wiping `amisInstructors` whenever an AMIS page loads. That wipe is why `liveClasses` was 0 and every schedule run aborted.
+- Refresh the AMIS class list automatically on AMIS page load when the cache is missing, for another term, or older than an hour. Logged as `[GradeSim] AMIS class auto-refresh`.
+- Reveal hover-only controls before searching for an Add button, and accept `Add`, `Add section`, `Select`, `Choose`, and `+` controls.
+
+## 2.23.0 (2026-12-13)
+
+- Create a Schedule refreshes the AMIS class list automatically when the cache is empty, instead of aborting with "refresh required". It logs the refresh response, waits up to 60 seconds for classes to arrive, and reports the exact reason if they do not.
+- Render the generated schedule in priority order: majors first, then GE electives, then HK/NSTP, with lecture and lab merged into one row per section.
+
+## 2.22.0 (2026-12-13)
+
+- Verify a pressed section by the planner's `Sections (N)` counter, or by the course code appearing on the timetable when the counter is hidden in a narrow window. The counter was not visible at the window size used in testing, which stopped every press before it ran.
+- Look for section rows across the whole page when the right panel does not show them.
+- Restore the generating tab exactly: the painted element is marked and restored, so the red tab returns to normal after generation.
+
+## 2.21.0 (2026-12-13)
+
+- Remove the random UI-first pass. It added unrelated sections before the schedule was computed.
+- Compute the schedule first (Method 0 pairwise lookahead, then the fallback methods), save and show it, then press Add for each planned section in one pass: search the course, open its card, click the matching section row and its Add control, and verify with the planner's `Sections (N)` counter.
+- Majors are pressed first, then GE, then HK/NSTP. Each step logs `add listed section` with `ok`, `reason`, and `placed`/`unplaced`.
+- If any section cannot be pressed, the plan is still written to the planner as a fallback.
+
+## 2.20.0 (2026-12-13)
+
+- Verify UI placements with the planner's own `Sections (N)` counter. A placement counts only when N rises. The previous check counted page elements and reported success while the grid stayed empty.
+- Stop automation from clicking Google Calendar, Export, Download, or Save image controls. Blocked download events are now only logged when they actually occur.
+- Persist the generated schedule in `chrome.storage.local` as JSON text, parse it back into objects on load, and render it as a readable list in the sidebar, so the result is visible even when the planner grid does not redraw. Nothing is downloaded.
+
+## 2.19.0 (2026-12-13)
+
+- Add a pairwise lookahead method as Method 0: every candidate is compared with every other subject's candidates, the most-constrained subject is placed next, and each step samples random comparison instances. Overlap-free schedules are preferred.
+- Cache every pairwise comparison and persist the cache in `chrome.storage.local` (`plannerPairCache`), so later presses and page loads reuse earlier comparisons.
+- Fix an early return: a UI placement that did not redraw the grid no longer ends the run. It now falls through to the data engine, so a schedule is always generated and saved.
+
+## 2.18.0 (2026-12-13)
+
+- Widen the automatic-download guard: it now blocks untrusted clicks on `.ics`/`text/calendar` links, `download=` links, `blob:`/`data:` links, and export controls labelled Google Calendar, Export, Download, or Save image. Real user clicks are unaffected.
+- Make the four fallback methods genuinely different: Method 1 randomized BFS, Method 2 randomized DFS, Method 3 most-constrained-first (fewest-section subjects placed first) BFS+DFS, Method 4 randomized BFS+DFS with overlaps kept.
+
+## 2.17.0 (2026-12-13)
+
+- Place overlapping subjects anyway: the tree search no longer rejects a collision, `pickFittingSection` falls back to an overlapping section, and the schedule reports `overlapCount` instead of failing.
+- Four automatic methods run in order with a 3000 ms budget each and an async yield between them: randomized picker, shuffled multi-pass, component-aware, guaranteed inclusion.
+- Block synthetic `.ics` / `text/calendar` downloads; only a real user click can download a calendar.
+- Clean logs: omit `reason` on success, add `reason` on every failure, log each method fallback with `yearKey`/`program`/`method`/`ok`/`reason`/`codes`/`overlaps`/`elapsedMs`, and summarise the curriculum self-test to counts plus ten compact failures.
+
+## 2.16.0 (2026-12-13)
+
+- Remove the automatic reload entirely: generating never refreshes the page, switches plan tabs, or triggers calendar downloads.
+- Colour the active plan tab red while a schedule is generating, and restore its colour in a `finally` block.
+- Add `[GradeSim]` debug logging for every stage: engine start/result, resolved codes, each UI add result, plan write payload, repaint check, and failures.
+- Add `gradeSimStorageReport()` plus a `GRADESIM_STORAGE_REPORT` message bridge that reports origin, iframe state, `localStorage`, `sessionStorage`, IndexedDB databases, and whether a plan key exists — because the planner was found to keep no plan in `localStorage`.
+
+## 2.15.0 (2026-12-13)
+
+- Replace the whole solver ladder with a randomized search tree: BFS and DFS over the same tree, with a reshuffled root order and reshuffled child order on every press.
+- Delete the previous randomized-repair, MRV/CSP and brute-force build path; the engine now reports `randomized BFS+DFS tree search`, node count, feasible count, finalists and the root order it used.
+- Reload the planner once per session after a direct plan write when the grid does not repaint, so the saved `schedule`/`roomCode`/`courseTitle` sections actually render.
+
+## 2.14.0 (2026-12-13)
+
+- Add pointer events (`pointerdown`/`pointerup`) and Enter/Space keyboard activation to card and section clicks, so React/Vue handlers that ignore `.click()` still fire.
+- Cache the section row index that worked per term+course in `chrome.storage.local`, and try it first on the next press.
+- Prioritise majors before GE electives, then HK/NSTP, both in the schedule engine and in the order subjects are added to the planner.
+
+## 2.13.0 (2026-12-13)
+
+- Treat the planner as the source of truth: it keeps its plan in memory, so writing `room-tba-planner` cannot update the grid. Schedule creation now places subjects by driving the planner's own card → section flow.
+- Replace the search-only Method 1 with a verified `card → section row` sequence, with relaxed section-row detection (no strict time format needed) and three click strategies.
+- Log `[GradeSim] planner add failed` with the search results and right-panel text when a subject cannot be placed, so the exact control can be identified.
+- Only report a subject as placed when the grid or a planner block actually changes.
+
+## 2.12.0 (2026-12-13)
+
+- Write the planner's real section schema — `courseCode`, `section`, `type`, `schedule`, `roomCode`, `courseTitle` — discovered from a live section in the console. Previously only three fields were written, so the planner discarded every generated section.
+- Build the `schedule` display string from AMIS meeting times (`M 7:00 AM-8:00 AM`), carry `courseTitle` and `roomCode`, and drop sections without a schedule before saving.
+- Expose `gradeSimCurriculumSelfTest()` to the page console through a `GRADESIM_SELFTEST` postMessage bridge, since content scripts live in an isolated world.
+- Self-test baseline on the reported term: 309 groups checked, 123 fully placed, 186 partial — mainly groups with no live sections in that term.
+
+## 2.11.1 (2026-12-13)
+
+- Detect the timetable grid itself (M/T/W/Th/F header row) and verify placements against blocks inside it, instead of relying on side-panel cards.
+- Clone the section schema from any section already in the planner before writing, so a saved plan uses the exact keys the planner accepts; the observed key list is logged once.
+- Repaint detection now waits for the grid via `waitForMutation` instead of fixed sleeps.
+- Add `gradeSimCurriculumSelfTest()` (and an automatic run once classes load) that builds a schedule for every group of all 35 programmes against the live class list and logs a pass/fail summary.
+- Add a `fast` mode to the scheduler (60 candidates, 25 repair moves, 300 ms, no brute force) for that sweep.
+
+## 2.11.0 (2026-12-13)
+
+- Verify every placement instead of trusting a click: a subject only counts once the planner actually renders it, and a section only counts once the grid changes.
+- Add `waitForMutation()` so placement waits for the planner's own repaint (MutationObserver + bounded poll) instead of fixed sleeps.
+- Use a strict Fisher–Yates `shuffleInPlace()` for slot/row selection.
+- Fix the contradictory status line (`placed 6; no free section for …`): a verified success now leaves the retry list, and an ignored click is removed from the placed list.
+- When the planner registers nothing, say so and fall through to the randomized repair / CSP / brute-force engine that writes the plan directly.
+
+## 2.10.2 (2026-12-13)
+
+- Add an exhaustive brute-force final fallback: pruned depth-first enumeration of the whole section cartesian product, capped at 400 000 combinations or 2 500 ms.
+- Small search spaces (≤ 50 000 combinations) are brute forced even when a randomized schedule exists, so the provably best arrangement is used; equal-scoring optima are still chosen at random.
+- Report `exhaustive` vs `capped` coverage, the combination count, and a `✓`/`✗` log of every method attempted in the planner status line.
+- When no complete schedule exists, return and report the best partial placement instead of claiming an invalid timetable.
+
+## 2.10.1 (2026-12-13)
+
+- Use randomized candidate generation with overlaps allowed during exploration, hard-conflict measurement, bounded section move/swap repair, separate strict validation, weighted optimization, and diversity selection as the data-driven schedule engine.
+- Keep candidate generation and strict validation separate; only zero-hard-violation schedules can be final alternatives.
+- Track generated/feasible/repaired candidates, average initial conflicts, first-feasible time and elapsed search time; show method and quality stats in the planner status line.
+- Bound candidate count, repair steps, option neighbourhood and total runtime; keep MRV/CSP as a fallback and partial non-conflicting placement as the final fallback.
+- Keep the planner-native Find schedules route first when available, and use the randomized repair engine before the MRV/CSP fallback.
+
+## 2.10.0 (2026-12-13)
+
+- Rebuild the schedule engine as a constraint-based timetabling solver: hard constraints (no overlap, Mon–Sat 7:00 AM–7:00 PM window, atomic lecture/lab groups, distinct courses) plus MRV backtracking with a node budget.
+- Rank complete schedules with the weighted objective `Z = 1·V + 2·B + 1.5·I + 4·W` (vacant periods, daily imbalance, long idle gaps, early/late classes) and keep the top five distinct alternatives.
+- Keep a greedy best-effort fill for over-constrained terms, and report the number of alternatives and the objective score in the status row.
+- Keep the planner's own Find schedules engine as the first choice when its panel is available.
+
+## 2.9.9 (2026-12-13)
+
+- Drop `HK 13` from the curriculum: `HK 12 or 13` now resolves to `HK 12`, and HK 13 is filtered out of every programme.
+- Create a Schedule now randomises the planner's own **Find me a schedule** controls (start time, free weekday, lunch, walking) and picks one of the generated candidate schedules at random, so each press gives a different valid timetable.
+- Report how many candidates the planner offered in the status line.
+
+## 2.9.8 (2026-12-13)
+
+- Fix `visible is not defined` in the planner content script by giving it its own visibility helper, which also repairs the planner conflict check.
+- Expand either-or curriculum tokens properly: `HK 12 or 13` now yields `HK 12` and `HK 13`, and bare numbers such as `13` are never listed as subjects in any curriculum.
+
+## 2.9.7 (2026-12-13)
+
+- Keep Your program and CURRICULUM selected across planner re-renders and Browse all courses; only a fresh tab or reload returns to Pick a Program.
+- Create a Schedule now falls back to the Browse all courses cards when the search box lists nothing, and reports the method that actually produced the schedule (Method 1 planner Find schedules, Method 2 search/section match, Method 2b browse cards, Method 5 plan write).
+- Force the planner to redraw after a written plan by re-selecting plan tabs, and state plainly when the grid did not redraw.
+
+## 2.9.6 (2026-12-13)
+
+- Stop placing a subject from switching the sidebar to Browse all courses; the sidebar keeps the clicked subject's sections, and the search box is restored to that code.
+- Add an opaque planner notification for Add, Remove, Undo, Redo and Create a Schedule, so confirmation no longer fades out.
+- Surface the real Create a Schedule error in the status row and the console instead of a generic message.
+
+## 2.9.5 (2026-12-13)
+
+- Mount the curriculum block directly under the **Search courses** bar instead of at the end of the sidebar, so it never requires scrolling past the course list.
+- Keep every control inside the grey block and let long labels, selects and codes wrap onto new lines.
+- Add more insertion methods for Create a Schedule: multi-strategy typing (native setter, `setRangeText`, `execCommand`, real key events, Enter), mouse/pointer clicking, and browsing the full course list with **Show more** pagination.
+- Remind the flow to try the planner's own **Find schedules → Use this schedule** generator first, then the section matcher, then the AMIS solver, then a direct plan write.
+
+## 2.9.4 (2026-12-13)
+
+- Create a Schedule now uses the planner's own **Find me a schedule → Use this schedule** generator first, so the chosen sections come from the planner's real data model.
+- Fall back through per-subject fitting-section placement, then the AMIS-data backtracking solver, then a direct plan write.
+- Add a real **Your program** dropdown that always starts on **Pick a Program** on a fresh tab or reload; the planner's own select is kept hidden as the value carrier.
+- **Browse all courses** now lives under the grey curriculum block, and the planner's duplicate button under Your program is hidden.
+- Programme and curriculum dropdowns stay mounted while searching or browsing courses.
+
+## 2.9.3 (2026-12-13)
+
+- Generate schedules by driving the planner's own course search and section list, so subjects are inserted exactly like a student adds them and really appear on the grid.
+- Create a Schedule no longer depends on the AMIS class cache; the AMIS-data path remains as a fallback when the planner search box is not found.
+- Move **Browse all courses** under the CURRICULUM dropdown, where course searching happens.
+- Start both dropdowns blank: the programme select is cleared when it offers a placeholder, and CURRICULUM stays empty until a programme is chosen.
+
+## 2.9.2 (2026-12-13)
+
+- The CURRICULUM dropdown now follows the **Your program** selection and is built from the UPLB programme database, so any degree programme can be browsed (BSCS keeps the curated 2018 sheet with GE/ELECTIVE, Thesis and SP groups).
+- Both dropdowns start empty: nothing is listed until a programme is actually selected.
+- Hide the planner's own course-chip list under the programme picker; **Display All Subjects** now shows every subject of the selected programme.
+- Stop Create a Schedule from reloading the page: the restored plan is verified through the planner's own store, and a rejected write is reported instead of silently refreshing.
+- Expose the programme and catalog databases to the planner content script so prerequisites and curricula resolve on that page.
+
+## 2.9.1 (2026-12-13)
+
+- Move the curriculum picker (year/semester dropdown, codes, Create a Schedule, Display All Subjects) out of the toolbar and into the left sidebar course list, re-attaching it whenever the planner re-renders.
+- Make every curriculum subject pill clickable: it picks a random section that fits the current schedule, merges it into the plan, and records the change on the undo stack.
+- Replace Create a Schedule's single greedy pass with randomized backtracking plus reshuffled restarts, and fall back to a partial best-effort schedule that reports the subjects it could not place.
+- Report missing AMIS section data ("Refresh classes from AMIS") instead of failing silently, and keep GE/ELECTIVE pills read-only since Create a Schedule fills them.
+
+## 2.9.0 (2026-12-13)
+
+- Add the 2018 BSCS curriculum picker under the planner toolbar: 1st–4th year, 1st/2nd sem, midyear, and the Thesis/SP 4th year groups, showing course codes only.
+- Add **Create a Schedule** for the selected year: it randomises real AMIS sections into a conflict-free schedule, fills `GE` slots from the GE elective list, and fills `ELECTIVE` slots from live courses outside the curriculum whose prerequisites are satisfied by the 1st–3rd year subjects.
+- Add **Display All Subjects** to show every curriculum code again.
+- Every generated schedule is written to the active planner plan and recorded on the undo stack, so `Ctrl + Z` restores the previous schedule.
+- Load the curriculum schedule builder and catalog on the planner page; expose `meetingDays`/`minutes` from the AMIS data module for reuse.
+- Keep the removal loop, the LIFO `addStack`, the planner-only conflict check and the AMIS overlay messages unchanged.
+
 ## 2.8.0 (2026-12-13)
 
 - Rebuild the Add phase as a LIFO `addStack`: the top course is searched, its green Add is clicked immediately, and it is popped only once Active Enlistment reports it as Bookmarked.

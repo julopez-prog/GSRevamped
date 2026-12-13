@@ -76,6 +76,31 @@ async function page(pages, tokenChange = false) {
   assert.strictEqual(p.data.scheduleConflicts([
     { courseCode: 'CMSC 40', sections: ['C'] },
   ], scheduleRows, 1262).missing.length, 1, 'unknown section timings fail validation');
+  const sameUnitRows = [
+    { course: { course_code: 'CMSC 50' }, section: 'A', term_id: 1262,
+      class_dates: [{ date: 'M', start_time: '9:00 AM', end_time: '10:00 AM' }] },
+    { course: { course_code: 'CMSC 50' }, section: 'A-1L', term_id: 1262,
+      class_dates: [{ date: 'M', start_time: '9:00 AM', end_time: '10:00 AM' }] },
+  ];
+  assert.strictEqual(p.data.scheduleConflicts([
+    { courseCode: 'CMSC 50', sections: ['A', 'A-1L'] },
+  ], sameUnitRows, 1262).conflicts.length, 0, 'a lecture and its lab are not two overlapping subjects');
+  const recitRows = [
+    { course: { course_code: 'CMSC 60' }, section: 'AB', term_id: 1262,
+      class_dates: [{ date: 'M', start_time: '9:00 AM', end_time: '10:00 AM' }] },
+    { course: { course_code: 'CMSC 60' }, section: 'AB1R', term_id: 1262,
+      class_dates: [{ date: 'M', start_time: '9:00 AM', end_time: '10:00 AM' }] },
+  ];
+  assert.strictEqual(p.data.scheduleConflicts([
+    { courseCode: 'CMSC 60', sections: ['AB', 'AB1R'] },
+  ], recitRows, 1262).conflicts.length, 0, 'a recit and its lecture are not two overlapping subjects');
+  const tbaRows = [
+    { course: { course_code: 'CMSC 199' }, section: 'A', term_id: 1262,
+      class_dates: [{ date: 'TBA', start_time: '', end_time: '' }] },
+  ];
+  assert.strictEqual(p.data.scheduleConflicts([
+    { courseCode: 'CMSC 199', sections: ['A'] },
+  ], tbaRows, 1262).missing.length, 0, 'a TBA row is present, not missing');
   assert.deepStrictEqual([...p.data.meetingsFromText('HEL2 M 09:00 AM - 12:00 PM')].map(meeting =>
     `${meeting.date}:${meeting.start_time}-${meeting.end_time}`), ['M:09:00 AM-12:00 PM']);
   const parsedTextMeeting = p.data.scheduleConflicts([
@@ -201,12 +226,186 @@ async function page(pages, tokenChange = false) {
   assert.strictEqual(reloads, 0, 'a repainted planner is not reloaded after undo/redo');
 
   const roomSource = source('room-tba');
+  assert(/function visible\(/.test(roomSource), 'the planner script defines its own visibility helper');
+  assert(/function expandToken\(/.test(roomSource), 'either-or curriculum tokens expand to real course codes');
+  assert(source('planner-schedule').includes('/^\\d+$/.test(courseCode)'), 'bare numbers are never listed as subjects');
   assert(roomSource.includes("'Undo (Ctrl + Z)'"), 'the toolbar shows an Undo (Ctrl + Z) button');
   assert(roomSource.includes("'Redo (Ctrl + Y)'"), 'the toolbar shows a Redo (Ctrl + Y) button');
   assert(/history\.undo\.push/.test(roomSource) && /history\.redo\.length = 0/.test(roomSource), 'a planner change pushes undo history and clears redo');
   assert(/from\.pop\(\)/.test(roomSource) && /to\.push\(current\)/.test(roomSource), 'undo and redo swap snapshots between the two stacks');
   assert(/function isTypingTarget\(/.test(roomSource), 'shortcuts are ignored while typing in a field');
   assert(/function recordPlannerChange\(/.test(roomSource), 'planner changes are recorded as history');
+  assert(roomSource.includes("'Create a Schedule'"), 'each curriculum group offers Create a Schedule');
+  assert(roomSource.includes("'Display All Subjects'"), 'the picker offers Display All Subjects');
+  assert(/function createYearSchedule\(/.test(roomSource), 'Create a Schedule builds and applies a schedule');
+  assert(/function requestCreateSchedule\(/.test(roomSource) && /'New plan tab'/.test(roomSource)
+    && /'Replace this tab'/.test(roomSource) && /'Cancel'/.test(roomSource),
+    'Create a Schedule asks for a new tab, replacing the current tab, or cancel');
+  assert(/function createNewPlanTab\(/.test(roomSource) && /planner-tab__tool--new/.test(roomSource),
+    'the new-tab choice presses the planner own New plan control');
+  assert(/function clearCurrentPlan\(/.test(roomSource) && /planner-offering__remove/.test(roomSource),
+    'the replace choice presses the planner own Remove controls');
+  assert(/function removePlannedSection\(/.test(roomSource) && /remove-not-registered/.test(roomSource),
+    'a section is removed through the same planner toggle when Remove is unavailable');
+  assert(/No live sections/.test(roomSource) && /summarizeCodes/.test(roomSource) && /, 6000\)/.test(roomSource),
+    'courses with no live section raise a longer bottom-left message');
+  assert(/view\.generating/.test(roomSource), 'a second Create a Schedule press is ignored while one is running');
+  assert(/function lockPlannerTabs\(/.test(roomSource) && /plannerTabsLocked/.test(roomSource),
+    'plan tabs are locked while a schedule is being built');
+  assert(/function planContainsSection\(/.test(roomSource) && /unitKey/.test(roomSource),
+    'the plan is checked by offering unit before pressing or reloading');
+  assert(/const offerings = plannerScheduleOfferings\(courses, term\);/.test(roomSource)
+    && !/\[\s*\.\.\.liveClasses,\s*\.\.\.plannerScheduleOfferings/.test(roomSource),
+    'Apply validates the plan’s own times instead of mixing live/DOM rows');
+  assert(/function repairPlanConflicts\(/.test(roomSource) && /repairPlanConflicts\(view, termId\)/.test(roomSource),
+    'the generated plan is repaired against the planner’s actual times');
+  assert(/function planBusyExcluding\(term, excludedCode, excludedSection/.test(roomSource)
+    && /planBusyExcluding\(term, courseCode, side\.section\)/.test(roomSource),
+    'the repair keeps other activities of the same code in the busy set');
+  assert(/function withEmbeddedParents\(/.test(source('planner-schedule'))
+    && /parent\.class_dates/.test(source('planner-schedule')),
+    'embedded AMIS parent lectures are expanded before grouping');
+  assert(/conflicts\.slice\(0, 8\)/.test(roomSource) && /slice\(0, 12\)/.test(source('planner-schedule')),
+    'the repair tries every conflict and both sides, including majors, HK and NSTP');
+  assert(/pickFittingSection\(courseCode, classes, busy, Math\.random, \{ strict: true \}\)/.test(roomSource),
+    'the repair never chooses an overlapping section');
+  assert(/planAuthoritative/.test(roomSource) && /\.planner-side \[data-amis-instructor\]/.test(roomSource),
+    'planned courses come from the stored plan, not course search results');
+  assert(/items\.slice\(0, 60\)/.test(roomSource), 'HK 12 activities beyond the first eight are inspected');
+  assert(/PROGRAM_SESSION_KEY/.test(roomSource) && /YEAR_SESSION_KEY/.test(roomSource),
+    'the chosen programme and year survive the one-time planner reload');
+  assert(/allowOverlaps: false/.test(roomSource) && /allowOverlaps: true/.test(roomSource),
+    'conflict-free methods run before the overlap fallback');
+  assert(/parentSectionIn = \(section, known\)/.test(source('planner-schedule')) && /function offerEntries\(/.test(source('planner-schedule')) && /'TBA'/.test(source('planner-schedule')),
+    'labs and TBA components belong to their lecture offering');
+  assert(/overlaps\.length && !allowOverlaps/.test(source('planner-schedule')),
+    'the tree search keeps overlapping leaves when overlaps are allowed');
+  assert(/function writePlannerSections\(/.test(roomSource), 'a generated schedule is written to the active plan');
+  assert(!/await restorePlan\(raw/.test(roomSource), 'no schedule is claimed from a storage write the planner never reads');
+  assert(/function renderCurriculumCodes\(/.test(roomSource), 'the curriculum chips render course codes only');
+  assert(/function mountCurriculum\(/.test(roomSource) && /function sidebarAnchor\(/.test(roomSource),
+    'the curriculum picker is moved into the left sidebar course list');
+  assert(/function bindProgramSelect\(/.test(roomSource), 'the picker follows the Your program dropdown');
+  assert(/function rebuildCurriculum\(/.test(roomSource), 'the CURRICULUM dropdown is rebuilt per programme');
+  assert(/function hideSiteCourseChips\(/.test(roomSource), 'the planner course chips are hidden in favour of Display All Subjects');
+  assert(/Pick a Program/.test(roomSource), 'the programme dropdown starts on Pick a Program');
+  assert(/function installBrowseButton\(/.test(roomSource) && /function hideOriginalBrowseButtons\(/.test(roomSource),
+    'Browse all courses is moved under the curriculum block');
+  assert(/function findScheduleThroughPlanner\(/.test(roomSource), 'the planner Find me a schedule engine is used first');
+  assert(/function plannerToast\(/.test(roomSource), 'add, remove, undo and redo raise a visible notification');
+  assert(/function waitForMutation\(/.test(roomSource), 'placement waits for the planner to repaint');
+  assert(/function shuffleInPlace\(/.test(roomSource), 'slot randomness uses a Fisher-Yates shuffle');
+  assert(/function plannerBlockCount\(/.test(roomSource), 'a section click is verified against the grid');
+  assert(/reason: 'not-added'/.test(roomSource), 'an ignored search click is not counted as placed');
+  assert(/function courseItemsFor\(/.test(roomSource) && /course-item__header/.test(roomSource),
+    'course cards under the planner search box are opened before pressing a section');
+  assert(/for \(let pass = 0; pass < 3/.test(roomSource), 'failed sections are retried in a randomized order');
+  assert(/function plainClick\(/.test(roomSource) && /section-row__toggle/.test(roomSource),
+    'the planner\'s own Add toggle is pressed exactly once');
+  assert(/aria-pressed/.test(roomSource), 'a press is verified by the planner Add control\'s own state');
+  assert(/function writePlannerSections\(/.test(roomSource) && /schedule: schedule\.length \? schedule : \['TBA'\]/.test(roomSource),
+    "a written section carries the planner's string-array schedule");
+  assert(/fresh: true/.test(roomSource), 'the guaranteed render path creates a fresh plan that account sync cannot overwrite');
+  assert(/startApplyHeartbeat/.test(source('amis-planner')) && /stopApplyHeartbeat/.test(source('amis-planner')),
+    'the AMIS apply writes a heartbeat and clears it when it ends');
+  assert(/activePlanIdByTerm\[termKey\] = plan\.id/.test(roomSource) && /termId: numericTerm/.test(roomSource),
+    'a plan is created for the term when the planner has none');
+  assert(/function reloadPlannerForSchedule\(/.test(roomSource) && /reloading planner to show schedule/.test(roomSource),
+    'the planner reloads once from a user action to hydrate a written plan');
+  assert(/APPLY_STALE_MS/.test(roomSource) && /function applyLocked\(/.test(roomSource) && /apply lock expired/.test(roomSource),
+    'an abandoned AMIS apply lock expires instead of freezing the planner');
+  assert(/curriculum-generated__add/.test(roomSource), 'each generated row has an Add button that presses the planner');
+  const plannerSource = source('amis-planner');
+  const backgroundSource = source('background');
+  assert(/autoRefreshClassesOnLoad/.test(plannerSource) && /AMIS_INSTRUCTORS_REFRESH/.test(plannerSource),
+    'AMIS refreshes its class cache on load through the background worker');
+  assert(!/plannerFresh|const fresh = stored/.test(plannerSource) && /trigger: 'amis-tab-load'/.test(plannerSource),
+    'AMIS refreshes classes on every full tab load, not only after an hour');
+  assert(/fetchInstructorsLocally/.test(plannerSource) && /requestClassRefresh/.test(plannerSource),
+    'the AMIS page only uses its local fetch as a fallback');
+  assert(/function pageIdle\(/.test(plannerSource) && /requestIdleCallback/.test(plannerSource),
+    'the automatic refresh waits for AMIS to finish booting');
+  assert(/async function autoRefreshClassesOnLoad[\s\S]{0,700}requestClassRefresh/.test(plannerSource)
+    && !/async function autoRefreshClassesOnLoad[\s\S]{0,700}fetchInstructorsLocally/.test(plannerSource),
+    'the automatic refresh does not parse the class list on the AMIS page');
+  assert(!/async function fetchInstructorsLocally[\s\S]{0,800}remove\('amisInstructors'\)/.test(plannerSource),
+    'a failed refresh preserves the previous class cache');
+  assert(/if \(token && token !== 'false'\)[\s\S]{0,160}autoRefreshClassesOnLoad/.test(plannerSource),
+    'logging in to AMIS refreshes classes by default');
+  assert(/importScripts\('amis-data\.js'\)/.test(backgroundSource) && /AMIS_PAGE_CONCURRENCY/.test(backgroundSource)
+    && /fetchAmisClassPage/.test(backgroundSource),
+    'the background worker fetches and maps the class list in parallel');
+  assert(/AMIS_INSTRUCTORS_REFRESH/.test(backgroundSource) && /wait !== false/.test(backgroundSource),
+    'the planner can return immediately while classes refresh');
+  assert(/amisClassRefresh/.test(backgroundSource) && /amisClassRefresh/.test(roomSource),
+    'refresh progress is reported without blocking the planner');
+  assert(/cacheReady = chrome\.storage\.local\.get\(\['amisInstructors'/.test(roomSource),
+    'the planner reads the class cache once at startup');
+  assert(!/if \(!isGradeSim && validTerm\(currentTerm\)\) void refresh/.test(plannerSource)
+    && /if \(!isGradeSim && validTerm\(currentTerm\)\) void sendLive\(\)/.test(plannerSource),
+    'switching to the Class schedule tab uses the cache instead of refetching');
+  assert(/const ordered = \[\.\.\.merged\.values\(\)\]\.sort/.test(roomSource),
+    'the rendered schedule lists majors first, then GE, then HK/NSTP');
+  assert(/function isExportControl\(/.test(roomSource) && /skipped export control/.test(roomSource),
+    'export and calendar controls are never clicked by automation');
+  assert(/plannerGeneratedSchedule/.test(roomSource) && /function renderGeneratedSchedule\(/.test(roomSource),
+    'the generated schedule is persisted as text and rendered from parsed objects');
+  assert(/engine: method\.engine/.test(roomSource) && /function randomizedLookaheadSearch\(/.test(source('planner-schedule')),
+    'the pairwise lookahead method is wired in as Method 0');
+  assert(/function comparePlacements\(/.test(source('planner-schedule')) && /plannerPairCache/.test(roomSource),
+    'pairwise comparisons are cached and persisted');
+  assert(/plainClick/.test(roomSource) && /plannerBlockCount\(\) !== before/.test(roomSource),
+    'a native Add press is a single click and is verified against the grid');
+  assert(/function forcePlannerRepaint\(/.test(roomSource), 'a written schedule is forced onto the grid');
+  assert(/plannerBlockCount\(\) !== before/.test(roomSource) && !/sectionAppeared|readSectionCount\(\) > before/.test(roomSource),
+    'a placement is verified by the planner grid, not a page-wide text count');
+  assert(/gradesimPainted/.test(roomSource), 'the generating tab is restored from its marked element');
+  assert(/function addAllListed\(/.test(roomSource) && /function addPlannedSection\(/.test(roomSource) && /section-row__toggle/.test(roomSource),
+    'Add is pressed for every planned section in one pass');
+  assert(/function sectionCandidates\(/.test(roomSource), 'section rows are found without a strict time format');
+  assert(/function activate\(/.test(roomSource), 'cards and rows are activated with pointer and keyboard events');
+  assert(/function rememberSection\(/.test(roomSource), 'the section that worked is cached for the next press');
+  assert(/priorityOf/.test(roomSource), 'majors are added before GE and HK/NSTP');
+  assert(/function randomizeFindControls\(/.test(roomSource), 'the planner generator controls are randomised');
+  assert(/useScheduleButtons\(\)\.length/.test(roomSource), 'a random generated candidate is chosen');
+  assert(/function typeSearch\(/.test(roomSource) && /function mouseClick\(/.test(roomSource) && /function pressEnter\(/.test(roomSource),
+    'search typing and clicking fall back through several input methods');
+  assert(/afterend/.test(roomSource), 'the curriculum block mounts under the search bar');
+  assert(/function courseSearchRoot\(/.test(roomSource) && /function plannerSearchInput\(/.test(roomSource),
+    "subjects are inserted through the planner's own search panel");
+  assert(/function createYearScheduleFromData\(/.test(roomSource), 'a data-driven fallback still builds a schedule');
+  assert(!/location\?\.reload/.test(roomSource) || /reloadPlannerForSchedule/.test(roomSource),
+    'generating a schedule never switches tabs; the only reload is the bounded plan hydration');
+  assert(/blob:\|data:/.test(roomSource) && /ADD TO GOOGLE CALENDAR/.test(roomSource),
+    'download guard covers blob links and calendar export controls');
+  assert(/ordering: 'mrv'/.test(roomSource) && /ordering = 'random'/.test(source('planner-schedule')),
+    'methods 3 uses most-constrained-first ordering');
+  assert(/function markGenerating\(/.test(roomSource), 'the active plan tab is coloured while generating');
+  assert(/function debugLog\(/.test(roomSource) && /function storageReport\(/.test(roomSource),
+    'generation steps and storage layout are logged for debugging');
+  assert(/function addSubjectToPlan\(/.test(roomSource), 'clicking a subject places a fitting section');
+  assert(/pickFittingSection/.test(roomSource), 'subject clicks use the fitting-section picker');
+  assert(/chip\.tagName === 'BUTTON'/.test(roomSource), 'curriculum pills are clickable buttons');
+  assert(!/writePlannerSections\(picked, \{ merge: true \}\)/.test(roomSource), 'a clicked subject is not written to storage the planner never reads');
+
+  const scheduleSource = source('planner-schedule');
+  assert(/BSCS_YEARS/.test(scheduleSource) && /GE_ELECTIVES/.test(scheduleSource), 'the 2018 BSCS table and GE list are embedded');
+  assert(/function buildYearSchedule\(/.test(scheduleSource), 'the schedule builder is available to the planner');
+  assert(/function pickFittingSection\(/.test(scheduleSource), 'the planner can place a single subject');
+  assert(/function randomizedRepairSearch\(/.test(scheduleSource), 'random restarts and local repair are the primary data-driven method');
+  assert(/function strictlyValidCandidate\(/.test(scheduleSource), 'only hard-constraint-valid schedules are retained');
+  assert(/function bruteForceSchedules\(/.test(scheduleSource), 'an exhaustive brute-force tier is the final fallback');
+  assert(/function randomizedTreeSearch\(/.test(scheduleSource), 'BFS and DFS share one randomized search tree');
+  assert(/const rootOrder = ordering === 'mrv'/.test(scheduleSource) && /shuffle\(subjects\.slice\(\), rng\)/.test(scheduleSource),
+    'the tree root order is randomized, with an optional most-constrained-first mode');
+  assert(/randomized \$\{strategy === 'both' \? 'BFS\+DFS'/.test(scheduleSource), 'the method reports the randomized tree search');
+  assert(/maxNodes: fast \? 4000 : 14000/.test(scheduleSource), 'the tree search has a node bound');
+  assert(/timeBudgetMs: timeBudgetMs \|\| \(fast \? 400 : 3000\)/.test(scheduleSource),
+    'each method has a 3 second wall-time bound');
+  assert(/function collectSchedules\(/.test(scheduleSource), 'Create a Schedule uses CSP backtracking');
+  assert(scheduleSource.includes('viable.length < options.length'), 'subjects with the fewest sections are placed first');
+  assert(/function scheduleMetrics\(/.test(scheduleSource), 'the weighted objective scores vacant periods and imbalance');
+  assert(/partial: unplaced\.length > 0/.test(scheduleSource), 'an over-constrained term returns a partial schedule');
 
   let backupBlob;
   const buttons = {};
@@ -431,8 +630,35 @@ async function page(pages, tokenChange = false) {
   // background.js GRADESIM_SAVE_PLAN sanitizes keys, merges selectedTracks, and checks origin.
   const bgStore = { selectedTracks: { BSBIO: 'micro' }, gradesData: { student_grades: { 1261: { values: [] } } } };
   let externalHandler;
+  let messageHandler;
+  let bgFetchCalls = 0;
+  let bgFetchPages = [];
+  let bgFetchStatus = 200;
+  let bgFetchToken = 'Bearer synthetic-token';
+  let bgTabs = [];
+  let bgTabMessages = {};
+  const bgFetch = async (url, options) => {
+    bgFetchCalls += 1;
+    const parsed = new URL(url);
+    if (!parsed.pathname.endsWith('/students/classes')) {
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+    assert.strictEqual(options.headers.Authorization, bgFetchToken);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, 5);
+      options.signal?.addEventListener('abort', () => {
+        clearTimeout(timer);
+        reject(options.signal.reason);
+      }, { once: true });
+    });
+    if (bgFetchStatus !== 200) return { ok: false, status: bgFetchStatus };
+    const page = Number(parsed.searchParams.get('page')) - 1;
+    if (!bgFetchPages[page]) return { ok: false, status: 500 };
+    return { ok: true, status: 200, json: async () => ({ classes: { data: bgFetchPages[page], last_page: bgFetchPages.length } }) };
+  };
   const bgCtx = vm.createContext({
-    URL,
+    URL, URLSearchParams, AbortController, setTimeout, clearTimeout,
+    fetch: bgFetch,
     chrome: {
       storage: {
         local: {
@@ -444,16 +670,26 @@ async function page(pages, tokenChange = false) {
         onChanged: { addListener() {} },
       },
       action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
-      tabs: { query: async () => [], sendMessage: async () => {} },
+      tabs: {
+        query: async () => bgTabs,
+        create: async () => ({ id: 1 }),
+        update: async () => {},
+        sendMessage: async (tabId, message) => bgTabMessages[tabId]?.(message),
+      },
       runtime: {
-        onMessage: { addListener() {} },
+        onMessage: { addListener(fn) { messageHandler = fn; } },
         onMessageExternal: { addListener(fn) { externalHandler = fn; } },
         onUpdateAvailable: { addListener() {} },
         onInstalled: { addListener() {} },
       },
     },
   });
+  vm.runInContext(source('amis-data'), bgCtx);
   vm.runInContext(source('background'), bgCtx);
+  const sendBackground = (message, sender) => new Promise(resolve => {
+    const handled = messageHandler(message, sender, resolve);
+    if (!handled) resolve({ rejected: true });
+  });
   const sendExternal = (origin, message) => new Promise(resolve => {
     const handled = externalHandler(message, { origin }, resolve);
     if (!handled) resolve({ rejected: true });
@@ -480,6 +716,132 @@ async function page(pages, tokenChange = false) {
   assert.deepStrictEqual(plain(bgStore.gradesData), { student_grades: { 1261: { values: [] } } });
   assert.strictEqual(bgStore.amisInstructors, undefined);
   assert.strictEqual(bgStore.unknownKey, undefined);
+
+  // AMIS_APPLY_SCHEDULE accepts UPLB course codes with periods (ENSC 10.1).
+  const applyResult = await sendBackground({
+    type: 'AMIS_APPLY_SCHEDULE',
+    payload: {
+      term: 1262,
+      courses: [
+        { courseCode: 'ENSC 10.1', sections: ['14L'], lectureSection: '14L' },
+        { courseCode: 'IE 151', sections: ['UV', 'UV2L'], lectureSection: 'UV', childSection: 'UV2L' },
+      ],
+    },
+  }, { url: 'https://room-tba.uplb.tools/planner', tab: { id: 1 } });
+  assert.deepStrictEqual(plain(applyResult), { ok: true, tabId: 1 });
+  assert(bgStore.amisApplySchedule?.courses?.some(course => course.courseCode === 'ENSC 10.1'),
+    'a course code with a period is accepted for AMIS apply');
+  assert(bgStore.amisApplySchedule.courses.some(course => course.courseCode === 'IE 151'));
+
+  // AMIS class refresh runs in the background, maps compact rows, and never
+  // stores the token or instructor user ids.
+  const bgRow = {
+    id: 1, course_code: 'CMSC 12', section: 'A-1L', type: 'LAB', term_id: 1262, facility_id: 'SMA 1',
+    course: { course_code: 'CMSC 12', title: 'Programming' },
+    class_dates: [{ date: 'M', start_time: '7:00 AM', end_time: '10:00 AM', faculty: faculty('SYNTHETIC TEACHER') }],
+    parent: { id: 2, section: 'A', type: 'LEC', term_id: 1262, facility_id: 'SMA 2',
+      class_dates: [{ date: 'TTh', start_time: '8:00 AM', end_time: '9:00 AM' }],
+      faculties: [faculty('SYNTHETIC LECTURER')] },
+    faculties: [faculty('SYNTHETIC TEACHER')],
+  };
+  bgFetchPages = [[bgRow], [{ ...bgRow, id: 3, section: 'A-2L' }]];
+  bgFetchCalls = 0;
+  const bgRefresh = await sendBackground({
+    type: 'AMIS_INSTRUCTORS_REFRESH', term: 1262, wait: true,
+    token: 'Bearer synthetic-token', sessionId: 'session-1',
+  }, { url: 'https://amis.uplb.edu.ph/student/enrollment' });
+  assert.strictEqual(bgRefresh.ok, true);
+  assert.strictEqual(bgRefresh.source, 'background');
+  assert.strictEqual(bgRefresh.count, 2);
+  assert.strictEqual(bgRefresh.pages, 2);
+  assert.strictEqual(bgFetchCalls, 2, 'both AMIS pages are fetched');
+  assert.strictEqual(bgStore.amisInstructors.classes.length, 2);
+  assert.strictEqual(bgStore.amisInstructors.classes[0].active_class_size, undefined,
+    'unused class sizes are not stored');
+  const bgNames = JSON.parse(JSON.stringify(bgStore.amisInstructors.names));
+  assert.deepStrictEqual(bgNames[bgCtx.GradeSimAmis.key(1262, 'CMSC 12', 'A-1L', 'LAB')], ['SYNTHETIC TEACHER']);
+  assert.deepStrictEqual(bgNames[bgCtx.GradeSimAmis.key(1262, 'CMSC 12', 'A', 'LEC')], ['SYNTHETIC LECTURER']);
+  assert(!JSON.stringify(bgStore).includes('private-user-id'));
+  assert(!JSON.stringify(bgStore).includes('synthetic-token'), 'the AMIS token is never persisted');
+  assert.strictEqual(bgStore.amisClassRefresh.state, 'done');
+
+  // Two tabs asking for the same term share one background fetch.
+  bgFetchPages = [[bgRow]];
+  bgFetchCalls = 0;
+  const [refreshA, refreshB] = await Promise.all([
+    sendBackground({ type: 'AMIS_INSTRUCTORS_REFRESH', term: 1261, wait: true }, { url: 'https://room-tba.uplb.tools/planner' }),
+    sendBackground({ type: 'AMIS_INSTRUCTORS_REFRESH', term: 1261, wait: true }, { url: 'https://room-tba.uplb.tools/planner' }),
+  ]);
+  assert.strictEqual(refreshA.ok, true);
+  assert.strictEqual(refreshB.ok, true);
+  assert.strictEqual(bgFetchCalls, 1, 'a simultaneous refresh reuses the in-flight fetch');
+
+  // A newer term aborts the older fetch instead of letting it overwrite the cache.
+  bgFetchPages = [[bgRow]];
+  const slower = sendBackground({
+    type: 'AMIS_INSTRUCTORS_REFRESH', term: 1258, wait: true,
+    token: 'Bearer synthetic-token', sessionId: '',
+  }, { url: 'https://amis.uplb.edu.ph/student/enrollment' });
+  await new Promise(resolve => setTimeout(resolve, 1));
+  const newer = sendBackground({
+    type: 'AMIS_INSTRUCTORS_REFRESH', term: 1257, wait: true,
+    token: 'Bearer synthetic-token', sessionId: '',
+  }, { url: 'https://amis.uplb.edu.ph/student/enrollment' });
+  const [slowerResult, newerResult] = await Promise.all([slower, newer]);
+  assert.strictEqual(slowerResult.ok, false);
+  assert(/replaced/.test(slowerResult.error), 'the older refresh reports that it was replaced');
+  assert.strictEqual(newerResult.ok, true);
+  assert.strictEqual(String(bgStore.amisInstructors.term), '1257', 'the newest term owns the cache');
+
+  // A planner with a cache does not wait for the network.
+  bgFetchPages = [[bgRow]];
+  bgFetchCalls = 0;
+  const early = await sendBackground({ type: 'AMIS_INSTRUCTORS_REFRESH', term: 1260, wait: false },
+    { url: 'https://room-tba.uplb.tools/planner' });
+  assert.strictEqual(early.ok, true);
+  assert.strictEqual(early.pending, true);
+  for (let i = 0; i < 200 && bgStore.amisClassRefresh?.state !== 'done'; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.strictEqual(bgStore.amisClassRefresh.state, 'done');
+  assert.strictEqual(String(bgStore.amisInstructors.term), '1260');
+  const fetchCountBeforeReuse = bgFetchCalls;
+  const reused = await sendBackground({ type: 'AMIS_INSTRUCTORS_REFRESH', term: 1260, wait: false },
+    { url: 'https://room-tba.uplb.tools/planner' });
+  assert.strictEqual(reused.reused, true);
+  assert.strictEqual(bgFetchCalls, fetchCountBeforeReuse, 'a just-finished refresh is reused instead of downloaded again');
+
+  // A failed refresh keeps the last good cache.
+  bgStore.amisInstructors = { term: '1262', fetchedAt: 1, names: {}, classes: [{ section: 'OLD' }] };
+  bgFetchToken = 'Bearer expired';
+  bgFetchStatus = 401;
+  const denied = await sendBackground({
+    type: 'AMIS_INSTRUCTORS_REFRESH', term: 1259, wait: true,
+    token: 'Bearer expired', sessionId: '',
+  }, { url: 'https://amis.uplb.edu.ph/student/enrollment' });
+  assert.strictEqual(denied.ok, false);
+  assert.strictEqual(bgStore.amisInstructors.classes[0].section, 'OLD');
+  bgFetchStatus = 200;
+
+  // Logging out clears the remembered AMIS session.
+  await sendBackground({ type: 'AMIS_CLASS_CREDENTIALS', token: '' }, { url: 'https://amis.uplb.edu.ph/student/enrollment' });
+  bgFetchCalls = 0;
+  const noSession = await sendBackground({ type: 'AMIS_INSTRUCTORS_REFRESH', term: 1263, wait: true },
+    { url: 'https://room-tba.uplb.tools/planner' });
+  assert.strictEqual(noSession.ok, false);
+  assert.strictEqual(bgFetchCalls, 0);
+  // After a worker restart, the planner can borrow a token from an open AMIS tab.
+  bgTabs = [{ id: 7, active: true, url: 'https://amis.uplb.edu.ph/student/enrollment' }];
+  bgTabMessages = { 7: message => (message.type === 'AMIS_CLASS_CREDENTIALS'
+    ? { ok: true, token: 'Bearer tab-token', sessionId: 'tab-session' } : null) };
+  bgFetchToken = 'Bearer tab-token';
+  bgFetchPages = [[bgRow]];
+  const viaTab = await sendBackground({ type: 'AMIS_INSTRUCTORS_REFRESH', term: 1256, wait: true },
+    { url: 'https://room-tba.uplb.tools/planner' });
+  assert.strictEqual(viaTab.ok, true);
+  assert.strictEqual(String(bgStore.amisInstructors.term), '1256');
+  bgTabs = [];
+  bgTabMessages = {};
+  assert.deepStrictEqual(await sendBackground({ type: 'AMIS_INSTRUCTORS_REFRESH', term: 1262 },
+    { url: 'https://evil.example' }), { rejected: true });
 
   // bridge.js GRADESIM_SAVE_PLAN sanitizes keys and replies over window.postMessage.
   const bridgeStore = { selectedTracks: { BSBIO: 'micro' } };

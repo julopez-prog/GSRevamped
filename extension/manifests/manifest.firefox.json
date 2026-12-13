@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Elbi GradeSim",
-  "version": "2.8.0",
+  "version": "2.37.0",
   "browser_specific_settings": {
     "gecko": {
       "id": "elbigradesim@stimmie.dev",
@@ -41,6 +41,7 @@
   },
   "background": {
     "scripts": [
+      "amis-data.js",
       "background.js"
     ]
   },
@@ -72,6 +73,9 @@
       ],
       "js": [
         "amis-data.js",
+        "catalog.js",
+        "curriculum.js",
+        "planner-schedule.js",
         "room-tba.js"
       ],
       "run_at": "document_idle",

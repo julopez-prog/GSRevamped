@@ -1,0 +1,1310 @@
+(function () {
+  'use strict';
+  // GradeSim planner schedule builder.
+  //
+  // Given one year/semester of the 2018 BSCS curriculum, pick a random set of
+  // real AMIS sections that do not overlap, resolving the ELECTIVE slots from
+  // courses outside the curriculum and the GE slots from the GE elective list.
+  // Everything here is pure data + computation so it can be unit tested without
+  // a browser.
+
+  const data = globalThis.GradeSimAmis;
+  const normalize = value => String(value || '').trim().replace(/\s+/g, ' ').toUpperCase();
+
+  // The 2018 BSCS curriculum exactly as printed on the curriculum sheet.
+  const BSCS_YEARS = [
+    { key: '1-1', year: 1, sem: '1', label: '1st Year — 1st Sem',
+      codes: ['CMSC 12', 'CMSC 56', 'ETHICS 1', 'MATH 27', 'STS 1', 'HK 11'] },
+    { key: '1-2', year: 1, sem: '2', label: '1st Year — 2nd Sem',
+      codes: ['ARTS 1', 'CMSC 21', 'CMSC 57', 'MATH 28', 'KAS 1 / HIST 1', 'HK 12 or 13'] },
+    { key: '2-1', year: 2, sem: '1', label: '2nd Year — 1st Sem',
+      codes: ['CMSC 22', 'CMSC 123', 'CMSC 130', 'CMSC 150', 'PI 10', 'HK 12 or 13', 'NSTP 1'] },
+    { key: '2-2', year: 2, sem: '2', label: '2nd Year — 2nd Sem',
+      codes: ['CMSC 23', 'CMSC 100', 'CMSC 127', 'CMSC 131', 'STAT 101', 'HK 12 or 13', 'NSTP 2'] },
+    { key: '3-1', year: 3, sem: '1', label: '3rd Year — 1st Sem',
+      codes: ['COMM 10', 'CMSC 124', 'CMSC 125', 'CMSC 132', 'CMSC 141', 'CMSC 170'] },
+    { key: '3-2', year: 3, sem: '2', label: '3rd Year — 2nd Sem',
+      codes: ['CMSC 128', 'CMSC 137', 'CMSC 142', 'CMSC 173', 'CMSC 180', 'GE'] },
+    { key: '3-M', year: 3, sem: 'M', label: '3rd Year — Midyear',
+      codes: ['CMSC 198'] },
+    { key: '4-1-thesis', year: 4, sem: '1', label: '4th Year — 1st Sem (Thesis)',
+      codes: ['CMSC 199', 'CMSC 200', 'ENG 10', 'GE', 'ELECTIVE', 'ELECTIVE'] },
+    { key: '4-2-thesis', year: 4, sem: '2', label: '4th Year — 2nd Sem (Thesis)',
+      codes: ['CMSC 200', 'GE', 'ELECTIVE', 'ELECTIVE', 'ELECTIVE', 'ELECTIVE'] },
+    { key: '4-1-sp', year: 4, sem: '1', label: '4th Year — 1st Sem (SP)',
+      codes: ['CMSC 190', 'CMSC 199', 'ENG 10', 'GE', 'ELECTIVE', 'ELECTIVE', 'ELECTIVE'] },
+    { key: '4-2-sp', year: 4, sem: '2', label: '4th Year — 2nd Sem (SP)',
+      codes: ['CMSC 190', 'GE', 'ELECTIVE', 'ELECTIVE', 'ELECTIVE', 'ELECTIVE'] },
+  ];
+
+  // GE elective list from the GE elective sheet.
+  const GE_ELECTIVES = [
+    'HUM 3', 'KAS 4', 'MATH 10', 'PHILARTS 1', 'PHILO 1', 'PS 21', 'SAS 1',
+    'SCIENCE 10', 'SCIENCE 11', 'SOSC 3', 'WIKA 1',
+  ];
+
+  // Alternatives written with "or" / "/" on the curriculum sheet. HK 13 is not
+  // an offered subject, so "HK 12 or 13" resolves to HK 12 only.
+  const ALTERNATIVES = {
+    'KAS 1 / HIST 1': ['KAS 1', 'HIST 1'],
+    'HK 12 OR 13': ['HK 12'],
+  };
+
+  // Codes that appear on the sheet but are not real subjects.
+  const INVALID_CODES = new Set(['HK 13']);
+
+  const GE_TOKEN = 'GE';
+  const ELECTIVE_TOKEN = 'ELECTIVE';
+
+  // Every literal course code that belongs to the BSCS curriculum. Used to keep
+  // free electives from duplicating a curriculum subject.
+  const CURRICULUM_CODES = new Set();
+  for (const entry of BSCS_YEARS) {
+    for (const token of entry.codes) {
+      const alternatives = ALTERNATIVES[normalize(token)];
+      if (alternatives) { for (const code of alternatives) CURRICULUM_CODES.add(code); continue; }
+      if (token === GE_TOKEN || token === ELECTIVE_TOKEN) continue;
+      if (INVALID_CODES.has(normalize(token))) continue;
+      CURRICULUM_CODES.add(normalize(token));
+    }
+  }
+  // Thesis and SP routes are both part of the programme.
+  for (const code of ['CMSC 190', 'CMSC 199', 'CMSC 200']) CURRICULUM_CODES.add(code);
+
+  const GE_SET = new Set(GE_ELECTIVES.map(normalize));
+
+  // Year 1-3 subjects are assumed passed when picking free electives.
+  const PASSED_THROUGH_THIRD_YEAR = new Set(
+    BSCS_YEARS.filter(entry => entry.year <= 3).flatMap(entry => entry.codes.flatMap(token => {
+      const alternatives = ALTERNATIVES[normalize(token)];
+      if (alternatives) return alternatives;
+      if (token === GE_TOKEN || token === ELECTIVE_TOKEN) return [];
+      return [normalize(token)];
+    })),
+  );
+
+  const shuffle = (items, rng) => {
+    const copy = items.slice();
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+  };
+
+  function meetingsOf(row) {
+    const output = [];
+    for (const date of row?.class_dates || []) {
+      const days = data.meetingDays(date?.date);
+      const start = data.minutes(date?.start_time);
+      const end = data.minutes(date?.end_time);
+      if (!days.length || start == null || end == null || end <= start) continue;
+      output.push({ days, start, end });
+    }
+    return output;
+  }
+
+  const overlaps = (a, b) => a.days.some(day => b.days.includes(day)) && a.start < b.end && b.start < a.end;
+
+  function fits(meetings, busy) {
+    for (const meeting of meetings) {
+      for (const other of busy) if (overlaps(meeting, other)) return false;
+    }
+    return true;
+  }
+
+  // Group AMIS rows into section choices: one lecture plus any child lab rows
+  // that belong to the same section.
+  // The planner stores a display string, not intervals, so build one it can parse.
+  const clock = minutesValue => {
+    const hour24 = Math.floor(minutesValue / 60);
+    const hour = hour24 % 12 || 12;
+    return `${hour}:${String(minutesValue % 60).padStart(2, '0')} ${hour24 < 12 ? 'AM' : 'PM'}`;
+  };
+  function scheduleText(meetings) {
+    return (meetings || [])
+      .map(meeting => `${meeting.days.join('')} ${clock(meeting.start)}-${clock(meeting.end)}`)
+      .join(', ');
+  }
+
+  // A child slot ("A-1L", "AB3L", "AB1R") belongs to its lecture unit. AMIS
+  // sometimes supplies `parent`, but often only the section name carries it, so
+  // both are used. This is the planner's own grouping rule.
+  const parentOfSection = value => {
+    const section = normalize(value);
+    const hyphenated = section.match(/^(.+)-\d+[A-Z]+$/);
+    if (hyphenated?.[1]) return hyphenated[1];
+    const compactLab = section.match(/^(.+)\dL$/);
+    if (compactLab?.[1]) return compactLab[1];
+    if (section.endsWith('R') && section.length > 1) return section.slice(0, -1);
+    return null;
+  };
+
+  const parentSectionIn = (section, known) => {
+    const first = parentOfSection(section);
+    if (!first) return null;
+    const stripped = first.replace(/\d+$/, '');
+    for (const candidate of [first, stripped]) {
+      if (candidate && candidate !== section && known.has(candidate)) return candidate;
+    }
+    return null;
+  };
+
+  const sameMeeting = (a, b) => a.start === b.start && a.end === b.end
+    && a.days.length === b.days.length && a.days.every(day => b.days.includes(day));
+
+  // Build one offering's entries: a lecture plus exactly one lab/recit
+  // alternative. Rows with the same section and type are merged (the same lab
+  // offered as several meeting rows is one component; four lab alternatives are
+  // four separate choices, never one offering with four labs).
+  function offerEntries(rows) {
+    const components = new Map();
+    for (const row of rows) {
+      const section = normalize(row.section);
+      const type = normalize(row.type || 'LEC');
+      if (!section) continue;
+      const key = `${section}|${type}`;
+      if (!components.has(key)) {
+        components.set(key, {
+          section,
+          type,
+          courseCode: normalize(row.course?.course_code || row.course_code),
+          courseTitle: row.course?.title || '',
+          roomCode: row.roomCode || row.room || row.facility?.code || row.facility_id || '',
+          meetings: [],
+        });
+      }
+      const component = components.get(key);
+      if (!component.roomCode && (row.roomCode || row.room)) {
+        component.roomCode = row.roomCode || row.room;
+      }
+      for (const meeting of meetingsOf(row)) {
+        if (!component.meetings.some(existing => sameMeeting(existing, meeting))) {
+          component.meetings.push(meeting);
+        }
+      }
+    }
+    const entries = [];
+    const busy = [];
+    for (const component of components.values()) {
+      // A component may not overlap another component of the same offering
+      // unless it is literally the same meeting (a shared lecture/lab slot).
+      const clash = component.meetings.some(meeting =>
+        busy.some(other => overlaps(meeting, other) && !sameMeeting(meeting, other)));
+      if (clash) return { ok: false, entries: [], meetings: [] };
+      busy.push(...component.meetings);
+      entries.push({
+        courseCode: component.courseCode,
+        section: component.section,
+        type: component.type,
+        courseTitle: component.courseTitle,
+        roomCode: component.roomCode,
+        schedule: component.meetings.length ? scheduleText(component.meetings) : 'TBA',
+        meetings: component.meetings,
+      });
+    }
+    return { ok: entries.length > 0, entries, meetings: busy };
+  }
+
+  // AMIS lists child lab/recit rows with the parent LEC embedded in `parent`,
+  // but often no separate lecture row. Without expanding it, a course looks
+  // like a lab-only subject and its lecture never reaches the plan.
+  function withEmbeddedParents(rows) {
+    const list = Array.isArray(rows) ? rows.slice() : [];
+    const ids = new Set(list.map(row => row?.id).filter(id => id != null));
+    const seen = new Set();
+    for (const row of list) {
+      const parent = row?.parent;
+      if (!parent || !parent.section) continue;
+      const courseCode = normalize(row.course?.course_code || row.course_code);
+      const key = parent.id != null
+        ? `id:${parent.id}`
+        : `sec:${courseCode}|${normalize(parent.section)}|${normalize(parent.type)}`;
+      if ((parent.id != null && ids.has(parent.id)) || seen.has(key)) continue;
+      seen.add(key);
+      list.push({
+        ...parent,
+        course: row.course || parent.course,
+        course_code: row.course?.course_code || row.course_code,
+        term_id: parent.term_id ?? row.term_id,
+        id: parent.id ?? `gradesim-parent-${key}`,
+        class_dates: Array.isArray(parent.class_dates) ? parent.class_dates : [],
+        roomCode: parent.facility_id || parent.roomCode || row.facility_id || '',
+        parent: undefined,
+      });
+    }
+    return list;
+  }
+
+  function sectionChoices(rows) {
+    const bySection = new Map();
+    for (const row of withEmbeddedParents(rows)) {
+      const section = normalize(row.section);
+      if (!section) continue;
+      if (!bySection.has(section)) bySection.set(section, []);
+      bySection.get(section).push(row);
+    }
+    const known = new Set(bySection.keys());
+    const childOf = new Map();
+    const children = new Map();
+    for (const section of known) {
+      const parent = parentSectionIn(section, known);
+      childOf.set(section, parent);
+      if (parent) {
+        if (!children.has(parent)) children.set(parent, []);
+        children.get(parent).push(section);
+      }
+    }
+    const choices = [];
+    for (const section of known) {
+      const parent = childOf.get(section);
+      const isChild = parent && parent !== section;
+      const ownRows = bySection.get(section) || [];
+      // A lecture with lab/recit alternatives is represented by its children;
+      // adding a lecture-only choice would let the solver pick the lecture
+      // without any lab. If the lecture section itself carries a lab, the
+      // planner keeps that parent offering too, so keep it here.
+      const parentHasLab = ownRows.some(row => normalize(row.type || 'LEC') !== 'LEC');
+      if (!isChild && children.has(section) && !parentHasLab) continue;
+      // A child offering is the parent's LECTURE plus the chosen child. Never
+      // pull the parent's own lab into a child alternative; that is how one lab
+      // could be multiplied or made to collide with its lecture.
+      const parentLectures = isChild
+        ? (bySection.get(parent) || []).filter(row => normalize(row.type || 'LEC') === 'LEC')
+        : [];
+      const group = isChild ? [...parentLectures, ...ownRows] : ownRows;
+      const offering = offerEntries(group);
+      if (!offering.ok) continue;
+      choices.push({ section, entries: offering.entries, meetings: offering.meetings });
+    }
+    return choices;
+  }
+
+  function prereqMet(code, catalog, passed) {
+    const entry = catalog?.[code];
+    if (!entry) return true; // no data: do not exclude a live course
+    for (const group of entry.pre || []) {
+      const options = Array.isArray(group) ? group : [group];
+      if (!options.some(option => passed.has(normalize(option)))) return false;
+    }
+    return true;
+  }
+
+  // Free electives: live courses outside the curriculum whose prerequisites are
+  // already satisfied by the assumed passed subjects.
+  function electivePool({ classes, catalog, passed, excluded = CURRICULUM_CODES }) {
+    const pool = new Map();
+    for (const row of classes) {
+      const code = normalize(row.course?.course_code || row.course_code);
+      if (!code || excluded.has(code) || GE_SET.has(code)) continue;
+      if (passed.has(code) && !prereqMet(code, catalog, passed)) continue;
+      if (!prereqMet(code, catalog, passed)) continue;
+      if (!pool.has(code)) pool.set(code, []);
+      pool.get(code).push(row);
+    }
+    return [...pool.entries()].map(([code, rows]) => ({ code, rows }));
+  }
+
+  function expandSlots(entry) {
+    const slots = [];
+    for (const token of entry.codes) {
+      const alternatives = ALTERNATIVES[normalize(token)];
+      if (alternatives) { slots.push({ kind: 'one', options: alternatives }); continue; }
+      if (token === GE_TOKEN) { slots.push({ kind: 'ge' }); continue; }
+      if (token === ELECTIVE_TOKEN) { slots.push({ kind: 'elective' }); continue; }
+      slots.push({ kind: 'one', options: [normalize(token)] });
+    }
+    return slots;
+  }
+
+  const unitOfSection = value => {
+    const section = normalize(value);
+    const parent = parentOfSection(section);
+    if (!parent) return section;
+    return parent.replace(/\d+$/, '') || parent;
+  };
+
+  const sameUnitPair = (a, b) => {
+    if (a === b) return true;
+    const parentA = parentOfSection(a);
+    const parentB = parentOfSection(b);
+    if (parentA && parentA === b) return true;
+    if (parentB && parentB === a) return true;
+    // Two different child alternatives of one lecture are not one unit.
+    if (parentA && parentB && parentA === parentB) return false;
+    return unitOfSection(a) === unitOfSection(b);
+  };
+
+  // The deterministically meaningful part of a schedule, used to compare runs
+  // and to detect overlaps in tests.
+  function conflicts(sections) {
+    const found = [];
+    for (let i = 0; i < sections.length; i++) {
+      for (let j = i + 1; j < sections.length; j++) {
+        const a = sections[i], b = sections[j];
+        // A lecture and its own lab/recit are one unit, not two subjects. Two
+        // different HK 12 activities are different units and can conflict.
+        if (a.courseCode === b.courseCode && sameUnitPair(a.section, b.section)) continue;
+        for (const left of a.meetings) {
+          for (const right of b.meetings) {
+            if (overlaps(left, right)) found.push([a.courseCode, b.courseCode]);
+          }
+        }
+      }
+    }
+    return found;
+  }
+
+  // ---- Hybrid constraint solver (CSP + weighted optimisation) --------------
+  // Hard constraints: no overlapping class, every meeting inside the school
+  // window (Mon–Sat, 7:00 AM–7:00 PM), and one complete section group per
+  // subject. Soft constraints are ranked with the weighted objective
+  // Z = w1·V + w2·B + w3·I + w4·W.
+  const DAY_START = 7 * 60;
+  const DAY_END = 19 * 60;
+  const WEIGHTS = { vacant: 1, imbalance: 2, idle: 1.5, preference: 4 };
+  const REPAIR_OPTION_CAP = 48;
+
+  const withinWindow = meetings => meetings.every(meeting => meeting.start >= DAY_START && meeting.end <= DAY_END);
+
+  function scheduleMetrics(sections) {
+    const byDay = new Map();
+    for (const section of sections) {
+      for (const meeting of section.meetings) {
+        for (const day of meeting.days) {
+          if (!byDay.has(day)) byDay.set(day, []);
+          byDay.get(day).push(meeting);
+        }
+      }
+    }
+    let vacant = 0;
+    let idle = 0;
+    let preference = 0;
+    const loads = [];
+    for (const blocks of byDay.values()) {
+      blocks.sort((a, b) => a.start - b.start);
+      let minutes = 0;
+      for (let index = 0; index < blocks.length; index++) {
+        minutes += blocks[index].end - blocks[index].start;
+        if (index) {
+          const gap = blocks[index].start - blocks[index - 1].end;
+          if (gap > 0) {
+            vacant += gap;
+            if (gap > 120) idle += gap - 120;
+          }
+        }
+        if (blocks[index].start < 8 * 60) preference += 1;   // unusually early
+        if (blocks[index].end > 18 * 60) preference += 2;    // unusually late
+      }
+      loads.push(minutes);
+    }
+    const imbalance = loads.length ? Math.max(...loads) - Math.min(...loads) : 0;
+    const score = WEIGHTS.vacant * vacant + WEIGHTS.imbalance * imbalance
+      + WEIGHTS.idle * idle + WEIGHTS.preference * preference;
+    return { vacant, imbalance, idle, preference, score, days: byDay.size };
+  }
+
+  const signatureOf = sections => sections
+    .map(item => `${item.courseCode}|${item.section}|${item.type}`).sort().join(',');
+
+  function candidateAssessment(candidate) {
+    let violations = 0;
+    const involved = new Set();
+    const usedCodes = new Map();
+    const sections = [];
+
+    for (let index = 0; index < candidate.length; index++) {
+      const placement = candidate[index];
+      if (!placement) {
+        violations += 1;
+        involved.add(index);
+        continue;
+      }
+      if (!withinWindow(placement.meetings)) {
+        violations += 1;
+        involved.add(index);
+      }
+      const previous = usedCodes.get(placement.code);
+      if (previous != null) {
+        violations += 1;
+        involved.add(index);
+        involved.add(previous);
+      } else {
+        usedCodes.set(placement.code, index);
+      }
+      sections.push(...placement.entries);
+    }
+
+    for (let left = 0; left < candidate.length; left++) {
+      const a = candidate[left];
+      if (!a) continue;
+      for (let right = left + 1; right < candidate.length; right++) {
+        const b = candidate[right];
+        if (!b || a.code === b.code) continue;
+        if (a.meetings.some(first => b.meetings.some(second => overlaps(first, second)))) {
+          violations += 1;
+          involved.add(left);
+          involved.add(right);
+        }
+      }
+    }
+    return { violations, involved, sections };
+  }
+
+  // Final gate is deliberately separate from the search penalty: a schedule
+  // is never presented as valid unless every hard constraint passes here.
+  function strictlyValidCandidate(candidate, expectedSubjects) {
+    if (!Array.isArray(candidate) || candidate.length !== expectedSubjects) return false;
+    if (candidate.some(place => !place || !Array.isArray(place.entries) || !place.entries.length
+        || !withinWindow(place.meetings))) return false;
+    const codes = candidate.map(place => place.code);
+    if (new Set(codes).size !== codes.length) return false;
+    const assessment = candidateAssessment(candidate);
+    return assessment.violations === 0 && conflicts(assessment.sections).length === 0;
+  }
+
+  function candidateFitness(candidate) {
+    const assessment = candidateAssessment(candidate);
+    const quality = scheduleMetrics(assessment.sections);
+    return { ...assessment, quality, fitness: assessment.violations * 100000 + quality.score };
+  }
+
+  function candidateKey(candidate) {
+    return candidate.map(place => place ? `${place.code}|${place.section}` : '-').join(',');
+  }
+
+  function candidateDistance(first, second) {
+    let distance = 0;
+    const size = Math.max(first.length, second.length);
+    for (let index = 0; index < size; index++) {
+      if (candidateKey([first[index]]) !== candidateKey([second[index]])) distance++;
+    }
+    return distance;
+  }
+
+  // Diversity selection: prefer finalists that differ by more than a fraction of
+  // the subjects, then relax the rule if there are not enough distinct results.
+  function rankDiverse(feasible, subjectCount, topK) {
+    feasible.sort((a, b) => a.metrics.score - b.metrics.score);
+    const diverse = [];
+    const threshold = Math.max(1, Math.ceil(subjectCount * 0.2));
+    for (const item of feasible) {
+      if (diverse.length >= topK) break;
+      const farEnough = diverse.every(other => !item.candidate || !other.candidate
+        || candidateDistance(item.candidate, other.candidate) >= threshold);
+      if (farEnough) diverse.push(item);
+    }
+    if (diverse.length < topK) {
+      for (const item of feasible) {
+        if (diverse.length >= topK) break;
+        if (!diverse.includes(item)) diverse.push(item);
+      }
+    }
+    return diverse;
+  }
+
+  // Random-restart generation deliberately permits overlaps. Local repair then
+  // moves/swaps assignments, and only zero-violation candidates survive.
+  function randomizedRepairSearch({
+    subjects,
+    placementsBySubject,
+    rng = Math.random,
+    maxCandidates = 240,
+    maxRepairSteps = 90,
+    timeBudgetMs = 900,
+    topK = 5,
+  } = {}) {
+    const started = Date.now();
+    const deadline = started + timeBudgetMs;
+    const feasible = [];
+    const seen = new Set();
+    let generated = 0;
+    let repaired = 0;
+    let repairAttempts = 0;
+    let totalInitialViolations = 0;
+    let firstFeasibleMs = null;
+    let bestHardViolations = Infinity;
+
+    const generate = () => subjects.map(subject => {
+      const options = shuffle(placementsBySubject.get(subject) || [], rng);
+      return options.length ? options[Math.floor(rng() * options.length)] : null;
+    });
+
+    const repair = candidate => {
+      let current = candidate.slice();
+      let currentFitness = candidateFitness(current);
+      let best = current;
+      let bestFitness = currentFitness;
+
+      for (let step = 0; step < maxRepairSteps && Date.now() < deadline; step++) {
+        if (currentFitness.violations === 0) return current;
+
+        const implicated = [...currentFitness.involved];
+        const candidatesToMove = implicated
+          .filter(index => (placementsBySubject.get(subjects[index]) || []).length > 1);
+        const moveIndex = candidatesToMove.length
+          ? candidatesToMove[Math.floor(rng() * candidatesToMove.length)]
+          : implicated.length
+            ? implicated[Math.floor(rng() * implicated.length)]
+            : current.findIndex((place, index) => !place && (placementsBySubject.get(subjects[index]) || []).length);
+        if (moveIndex < 0) break;
+
+        const options = shuffle(placementsBySubject.get(subjects[moveIndex]) || [], rng);
+        let next = null;
+        let nextFitness = null;
+        for (const option of options) {
+          if (current[moveIndex] && option.code === current[moveIndex].code
+              && option.section === current[moveIndex].section) continue;
+          const trial = current.slice();
+          trial[moveIndex] = option;
+          const fitness = candidateFitness(trial);
+          if (!nextFitness || fitness.fitness < nextFitness.fitness) {
+            next = trial;
+            nextFitness = fitness;
+          }
+          if (fitness.violations === 0) break;
+        }
+
+        // A random swap is another repair move when a single reassignment stalls.
+        if ((!nextFitness || nextFitness.violations >= currentFitness.violations)
+            && current.length > 1 && rng() < 0.5) {
+          const swapTargets = implicated.filter(index => index !== moveIndex && current[index]);
+          const otherIndex = swapTargets.length
+            ? swapTargets[Math.floor(rng() * swapTargets.length)]
+            : Math.floor(rng() * current.length);
+          const aOptions = placementsBySubject.get(subjects[moveIndex]) || [];
+          const bOptions = placementsBySubject.get(subjects[otherIndex]) || [];
+          const swapAllowed = current[otherIndex]
+            && aOptions.some(option => option.code === current[otherIndex].code && option.section === current[otherIndex].section)
+            && current[moveIndex]
+            && bOptions.some(option => option.code === current[moveIndex].code && option.section === current[moveIndex].section);
+          if (otherIndex !== moveIndex && swapAllowed) {
+            const swap = current.slice();
+            [swap[moveIndex], swap[otherIndex]] = [swap[otherIndex], swap[moveIndex]];
+            const swappedFitness = candidateFitness(swap);
+            if (!nextFitness || swappedFitness.fitness < nextFitness.fitness) {
+              next = swap;
+              nextFitness = swappedFitness;
+            }
+          }
+        }
+
+        if (!nextFitness) break;
+        const delta = nextFitness.fitness - currentFitness.fitness;
+        const temperature = Math.max(0.05, 2 * (1 - step / maxRepairSteps));
+        const accept = delta <= 0 || rng() < Math.exp(-delta / temperature);
+        if (accept) {
+          current = next;
+          currentFitness = nextFitness;
+        }
+        if (nextFitness.fitness < bestFitness.fitness) {
+          best = next;
+          bestFitness = nextFitness;
+        }
+      }
+      return best;
+    };
+
+    for (let index = 0; index < maxCandidates && Date.now() < deadline; index++) {
+      generated += 1;
+      let candidate = generate();
+      let assessment = candidateAssessment(candidate);
+      totalInitialViolations += assessment.violations;
+      bestHardViolations = Math.min(bestHardViolations, assessment.violations);
+      if (assessment.violations) {
+        repairAttempts += 1;
+        candidate = repair(candidate);
+        assessment = candidateAssessment(candidate);
+        if (assessment.violations === 0) repaired += 1;
+      }
+      // Strict validation: no candidate with hard violations is presented.
+      if (assessment.violations !== 0 || !strictlyValidCandidate(candidate, subjects.length)) continue;
+      if (firstFeasibleMs === null) firstFeasibleMs = Date.now() - started;
+      const key = candidateKey(candidate);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      feasible.push({ candidate, sections: assessment.sections, metrics: scheduleMetrics(assessment.sections) });
+    }
+
+    const diverse = rankDiverse(feasible, subjects.length, topK);
+
+    return {
+      solutions: diverse.map(solution => ({
+        ...solution,
+        signature: signatureOf(solution.sections),
+      })),
+      stats: {
+        generated,
+        feasible: feasible.length,
+        repaired,
+        repairAttempts,
+        averageInitialViolations: generated ? totalInitialViolations / generated : 0,
+        bestHardViolations: Number.isFinite(bestHardViolations) ? bestHardViolations : 0,
+        firstFeasibleMs,
+        elapsedMs: Date.now() - started,
+      },
+    };
+  }
+
+  // Depth-first search with MRV (fewest feasible sections first), a node budget,
+  // and collection of the top K distinct complete schedules by objective score.
+  function collectSchedules({ subjects, placementsBySubject, rng = Math.random, nodeBudget = 40000, topK = 5 }) {
+    const solutions = [];
+    const assigned = new Map();
+    const usedCodes = new Set();
+    let nodes = 0;
+
+    const search = busy => {
+      nodes += 1;
+      if (nodes > nodeBudget * 4) return;
+      if (assigned.size === subjects.length) {
+        const sections = [...assigned.values()].flatMap(place => place.entries);
+        solutions.push({ sections, metrics: scheduleMetrics(sections) });
+        return;
+      }
+      let pick = null;
+      let options = null;
+      for (const key of subjects) {
+        if (assigned.has(key)) continue;
+        const viable = (placementsBySubject.get(key) || []).filter(place =>
+          !usedCodes.has(place.code) && withinWindow(place.meetings) && fits(place.meetings, busy));
+        if (!viable.length) return;                      // hard-constraint dead end
+        if (!options || viable.length < options.length) { pick = key; options = viable; }
+      }
+      if (!pick) return;
+      for (const place of shuffle(options, rng).slice(0, 8)) {
+        assigned.set(pick, place);
+        usedCodes.add(place.code);
+        busy.push(...place.meetings);
+        search(busy);
+        busy.length -= place.meetings.length;
+        usedCodes.delete(place.code);
+        assigned.delete(pick);
+        if (nodes > nodeBudget * 4) return;
+      }
+    };
+
+    search([]);
+    const seen = new Set();
+    return solutions
+      .filter(solution => {
+        const key = signatureOf(solution.sections);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      // Equal-scoring schedules keep a random order, so every press can differ.
+      .map(solution => ({ ...solution, tie: rng() }))
+      .sort((a, b) => (a.metrics.score - b.metrics.score) || (a.tie - b.tie))
+      .slice(0, topK);
+  }
+
+  // Best-effort placement when no complete assignment exists.
+  function greedyFill(resolved, placementsBySubject, rng) {
+    const busy = [];
+    const used = new Set();
+    const sections = [];
+    for (let index = 0; index < resolved.length; index++) {
+      const options = shuffle(placementsBySubject.get(`${index}`) || [], rng);
+      const place = options.find(option => !used.has(option.code)
+        && withinWindow(option.meetings) && fits(option.meetings, busy));
+      if (!place) continue;
+      used.add(place.code);
+      busy.push(...place.meetings);
+      sections.push(...place.entries);
+    }
+    return { sections, codes: [...used] };
+  }
+
+  // FINAL FALLBACK: exhaustive brute force over the full section cartesian
+  // product, pruned by the busy set. It walks every combination unless the
+  // iteration/time cap is hit, so a valid schedule is found whenever one
+  // exists within the cap, and the best-scoring one is known exactly when the
+  // walk completes.
+  function bruteForceSchedules({
+    subjects,
+    placementsBySubject,
+    rng = Math.random,
+    maxCombinations = 400000,
+    timeBudgetMs = 2500,
+    topK = 5,
+  } = {}) {
+    const started = Date.now();
+    const order = subjects
+      .map((key, index) => ({ key, index, options: placementsBySubject.get(key) || [] }))
+      .sort((a, b) => a.options.length - b.options.length);
+    const product = order.reduce((total, slot) => Math.min(total, 1e12) * Math.max(1, slot.options.length), 1);
+
+    const chosen = new Array(subjects.length);
+    const busy = [];
+    const used = new Set();
+    const feasible = [];
+    const seen = new Set();
+    let tried = 0;
+    let placedMost = 0;
+    let bestPartial = null;
+    let stopped = false;
+    let exhaustive = true;
+
+    const walk = depth => {
+      if (stopped) return;
+      if (tried >= maxCombinations || Date.now() - started > timeBudgetMs) {
+        stopped = true;
+        exhaustive = false;
+        return;
+      }
+      if (depth === order.length) {
+        const sections = chosen.flatMap(place => place.entries);
+        if (conflicts(sections).length) return;
+        const candidate = chosen.slice();
+        const key = candidateKey(candidate);
+        if (seen.has(key)) return;
+        seen.add(key);
+        feasible.push({ candidate, sections, metrics: scheduleMetrics(sections) });
+        return;
+      }
+      const slot = order[depth];
+      if (!slot.options.length) return;
+      for (const place of slot.options) {
+        tried += 1;
+        if (used.has(place.code)) continue;
+        if (!withinWindow(place.meetings)) continue;
+        if (!fits(place.meetings, busy)) continue;
+        chosen[slot.index] = place;
+        used.add(place.code);
+        busy.push(...place.meetings);
+        const placedNow = used.size;
+        if (placedNow > placedMost) {
+          placedMost = placedNow;
+          bestPartial = { candidate: chosen.slice(), sections: chosen.filter(Boolean).flatMap(p => p.entries) };
+        }
+        walk(depth + 1);
+        busy.length -= place.meetings.length;
+        used.delete(place.code);
+        chosen[slot.index] = undefined;
+        if (stopped) return;
+      }
+    };
+
+    walk(0);
+    const diverse = rankDiverse(feasible, subjects.length, topK);
+    return {
+      solutions: diverse.map(solution => ({ ...solution, signature: signatureOf(solution.sections) })),
+      stats: {
+        method: 'exhaustive brute force',
+        generated: tried,
+        feasible: feasible.length,
+        repaired: 0,
+        product,
+        exhaustive,
+        elapsedMs: Date.now() - started,
+        bestPartial: bestPartial ? { sections: bestPartial.sections, placed: placedMost } : null,
+      },
+    };
+  }
+
+  // Placement priority: majors first, then GE electives, then HK/NSTP.
+  const SUPPORT_PREFIX = /^(HK|NSTP|PE)\b/i;
+  function priorityOf(code) {
+    const value = normalize(code);
+    if (SUPPORT_PREFIX.test(value)) return 3;
+    if (GE_SET.has(value)) return 2;
+    return 1;
+  }
+
+  // Randomized BFS/DFS over a search tree whose root order and child order are
+  // reshuffled on every press. This replaces the earlier solver ladder.
+  function randomizedTreeSearch({
+    subjects,
+    placementsBySubject,
+    rng = Math.random,
+    strategy = 'both',
+    maxNodes = 12000,
+    timeBudgetMs = 3000,
+    topK = 5,
+    solutionCap = 300,
+    allowOverlaps = true,
+    ordering = 'random',
+  } = {}) {
+    const started = Date.now();
+    const solutions = [];
+    const seen = new Set();
+    let nodes = 0;
+
+    const rootOrder = ordering === 'mrv'
+      ? shuffle(subjects.slice(), rng).sort((a, b) =>
+        (placementsBySubject.get(a) || []).length - (placementsBySubject.get(b) || []).length)
+      : shuffle(subjects.slice(), rng);
+    const children = new Map();
+    for (const key of subjects) children.set(key, shuffle((placementsBySubject.get(key) || []).slice(), rng));
+
+    const pushSolution = assigned => {
+      const sections = assigned.flatMap(place => place.entries);
+      const overlaps = conflicts(sections);
+      // Overlaps are a fallback, not a rejection, when the caller allows them.
+      if (overlaps.length && !allowOverlaps) return;
+      const candidate = assigned.slice();
+      const key = candidateKey(candidate);
+      if (seen.has(key)) return;
+      seen.add(key);
+      solutions.push({ candidate, sections, metrics: scheduleMetrics(sections), overlapCount: overlaps.length });
+    };
+
+    const explore = useStack => {
+      const frontier = [{ depth: 0, assigned: [], busy: [], used: new Set() }];
+      while (frontier.length && nodes < maxNodes
+          && Date.now() - started < timeBudgetMs && solutions.length < solutionCap) {
+        const state = useStack ? frontier.pop() : frontier.shift();
+        nodes += 1;
+        if (state.depth >= rootOrder.length) { pushSolution(state.assigned); continue; }
+        const key = rootOrder[state.depth];
+        for (const place of children.get(key) || []) {
+          if (state.used.has(place.code)) continue;
+          if (!withinWindow(place.meetings)) continue;
+          // Overlaps are allowed: a subject is placed even if it shares a slot.
+          if (!allowOverlaps && !fits(place.meetings, state.busy)) continue;
+          const used = new Set(state.used);
+          used.add(place.code);
+          frontier.push({
+            depth: state.depth + 1,
+            assigned: state.assigned.concat(place),
+            busy: state.busy.concat(place.meetings),
+            used,
+          });
+        }
+      }
+    };
+
+    if (strategy === 'bfs' || strategy === 'both') explore(false);
+    if ((strategy === 'dfs' || strategy === 'both') && solutions.length < solutionCap) explore(true);
+
+    // Rank conflict-free leaves first; overlapping leaves exist only when no
+    // clean arrangement was found (or allowOverlaps is false, making them moot).
+    const clean = solutions.filter(item => !item.overlapCount);
+    const pool = clean.length ? clean : solutions;
+    return {
+      solutions: rankDiverse(pool, subjects.length, topK),
+      stats: {
+        method: `randomized ${strategy === 'both' ? 'BFS+DFS' : strategy.toUpperCase()} tree search`,
+        generated: nodes,
+        feasible: solutions.length,
+        rootOrder: rootOrder.slice(),
+        elapsedMs: Date.now() - started,
+        strategy,
+      },
+    };
+  }
+
+  // ---- Pairwise lookahead search with a persistent comparison cache ---------
+  // Every candidate is compared with the other subjects' candidates. A pair's
+  // result is cached under a stable key, so repeated presses reuse earlier
+  // comparisons. The page persists the cache in chrome.storage.local.
+  const pairCache = new Map();
+  const placementSignature = place => `${place.code}#${place.section}#${place.meetings
+    .map(meeting => `${meeting.days.join('')}${meeting.start}-${meeting.end}`).join(';')}`;
+
+  function comparePlacements(first, second) {
+    const a = placementSignature(first);
+    const b = placementSignature(second);
+    const key = a < b ? `${a}~${b}` : `${b}~${a}`;
+    if (pairCache.has(key)) return pairCache.get(key);
+    const compatible = first.code !== second.code
+      && !first.meetings.some(left => second.meetings.some(right => overlaps(left, right)));
+    pairCache.set(key, compatible);
+    return compatible;
+  }
+
+  function exportPairCache(limit = 20000) {
+    return [...pairCache.entries()].slice(-limit);
+  }
+
+  function importPairCache(entries) {
+    for (const [key, value] of entries || []) {
+      if (typeof key === 'string' && typeof value === 'boolean' && !pairCache.has(key)) pairCache.set(key, value);
+    }
+    return pairCache.size;
+  }
+
+  // Greedy restarts with lookahead. Each step picks the most-constrained
+  // unplaced subject (ties random), then scores its options against everything
+  // already placed plus a random sample of the other subjects (randomized
+  // comparison instances). Overlap-free schedules are preferred.
+  function randomizedLookaheadSearch({
+    subjects,
+    placementsBySubject,
+    rng = Math.random,
+    budgetMs = 3000,
+    restarts = 600,
+    sampleSize = 6,
+    topK = 5,
+  } = {}) {
+    const started = Date.now();
+    const solutions = [];
+    const seen = new Set();
+    let restartsRun = 0;
+    let comparisons = 0;
+
+    while (restartsRun < restarts && Date.now() - started < budgetMs) {
+      restartsRun += 1;
+      const remaining = new Set(subjects);
+      const chosen = [];
+      const usedCodes = new Set();
+      let dead = false;
+
+      while (remaining.size && !dead) {
+        const keys = shuffle([...remaining], rng);
+        let subject = keys[0];
+        let fewest = Infinity;
+        for (const key of keys) {
+          const count = (placementsBySubject.get(key) || []).filter(p => !usedCodes.has(p.code)).length;
+          if (count < fewest) { fewest = count; subject = key; }
+        }
+        const options = shuffle((placementsBySubject.get(subject) || []).filter(p => !usedCodes.has(p.code)), rng);
+        if (!options.length) { dead = true; break; }
+
+        const others = shuffle([...remaining].filter(key => key !== subject), rng).slice(0, sampleSize);
+        let best = null;
+        let bestScore = -Infinity;
+        for (const option of options.slice(0, sampleSize * 2)) {
+          let score = 0;
+          for (const placed of chosen) {
+            comparisons += 1;
+            if (comparePlacements(option, placed)) score += 2;
+          }
+          for (const key of others) {
+            const candidates = (placementsBySubject.get(key) || []).filter(p => !usedCodes.has(p.code));
+            if (candidates.some(other => { comparisons += 1; return comparePlacements(option, other); })) score += 1;
+          }
+          score += rng() * 0.5;
+          if (score > bestScore) { bestScore = score; best = option; }
+        }
+        chosen.push(best);
+        usedCodes.add(best.code);
+        remaining.delete(subject);
+      }
+
+      if (dead || chosen.length !== subjects.length) continue;
+      const sections = chosen.flatMap(place => place.entries);
+      const key = signatureOf(sections);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      solutions.push({
+        candidate: chosen.slice(),
+        sections,
+        metrics: scheduleMetrics(sections),
+        overlapCount: conflicts(sections).length,
+        signature: key,
+      });
+    }
+
+    const clean = solutions.filter(item => item.overlapCount === 0);
+    const pool = clean.length ? clean : solutions;
+    return {
+      solutions: rankDiverse(pool, subjects.length, topK),
+      stats: {
+        method: 'pairwise lookahead (cached comparisons)',
+        generated: restartsRun,
+        feasible: solutions.length,
+        cleanFeasible: clean.length,
+        comparisons,
+        cacheSize: pairCache.size,
+        rootOrder: [],
+        elapsedMs: Date.now() - started,
+        strategy: 'pairwise',
+      },
+    };
+  }
+
+  // Local repair: if the chosen leaf has an avoidable overlap, replace one
+  // conflicting subject with another section/alternative that fits everything
+  // else. This keeps the lecture+lab unit's full meeting list in the check.
+  function repairCandidate(candidate, placementsBySubject, rng = Math.random, maxSteps = 24) {
+    if (!Array.isArray(candidate) || !candidate.length) return candidate;
+    const current = candidate.slice();
+    const subjectByCode = new Map();
+    for (const [key, options] of placementsBySubject) {
+      for (const place of options) {
+        if (place?.code && !subjectByCode.has(place.code)) subjectByCode.set(place.code, key);
+      }
+    }
+    for (let step = 0; step < maxSteps; step++) {
+      const clashes = conflicts(current.filter(Boolean).flatMap(place => place.entries)).slice(0, 12);
+      if (!clashes.length) return current;
+      let changed = false;
+      for (const [first, second] of clashes) {
+        for (const code of [second, first]) {
+          const key = subjectByCode.get(code);
+          if (key == null) continue;
+          const index = current.findIndex(place => place?.code === code);
+          if (index < 0) continue;
+          const others = current.filter((place, i) => i !== index && place).flatMap(place => place.meetings);
+          const usedCodes = new Set(current.filter((place, i) => i !== index && place).map(place => place.code));
+          const options = shuffle((placementsBySubject.get(key) || []).slice(), rng);
+          const replacement = options.find(place => !usedCodes.has(place.code) && fits(place.meetings, others));
+          if (replacement) {
+            current[index] = replacement;
+            changed = true;
+            break;
+          }
+        }
+        if (changed) break;
+      }
+      if (!changed) return current;
+    }
+    return current;
+  }
+
+  function buildYearSchedule({
+    yearKey, groups, excludeCodes, classes = [], catalog = {}, rng = Math.random, track = 'sp', fast = false,
+    allowOverlaps = true, strategy = 'both', timeBudgetMs = null, ordering = 'random', engine = 'tree', term = null,
+  } = {}) {
+    const list = Array.isArray(groups) && groups.length ? groups : BSCS_YEARS;
+    const entry = list.find(item => item.key === yearKey);
+    if (!entry) return { ok: false, reason: 'unknown-year', message: 'Choose a year and semester first.' };
+    if (!Array.isArray(classes) || !classes.length) {
+      return { ok: false, reason: 'no-classes', message: 'Refresh classes from AMIS before creating a schedule.' };
+    }
+    // Never mix another semester's rows into this plan.
+    const scoped = term == null || term === ''
+      ? classes
+      : classes.filter(row => row?.term_id == null || String(row.term_id) === String(term));
+    if (!scoped.length) {
+      return { ok: false, reason: 'no-classes-term', message: 'AMIS has no classes for this planner term. Open AMIS on that term and refresh.' };
+    }
+    const excluded = excludeCodes instanceof Set ? excludeCodes : CURRICULUM_CODES;
+
+    // Rows are indexed by course so a slot only considers live courses.
+    const byCourse = new Map();
+    for (const row of scoped) {
+      const code = normalize(row.course?.course_code || row.course_code);
+      if (!code) continue;
+      if (!byCourse.has(code)) byCourse.set(code, []);
+      byCourse.get(code).push(row);
+    }
+    const catalogSafe = catalog || {};
+    const passed = new Set(PASSED_THROUGH_THIRD_YEAR);
+    const pool = electivePool({ classes: scoped, catalog: catalogSafe, passed, excluded });
+    const gePool = GE_ELECTIVES.filter(code => byCourse.has(code));
+    const slots = expandSlots(entry);
+    const electiveCount = slots.filter(slot => slot.kind === 'elective').length;
+    const geCount = slots.filter(slot => slot.kind === 'ge').length;
+
+    if (!gePool.length && geCount) {
+      return { ok: false, reason: 'no-ge', message: 'AMIS has no live section for any GE elective this term.' };
+    }
+    if (pool.length < electiveCount) {
+      return { ok: false, reason: 'no-electives', message: 'AMIS has too few elective sections this term.' };
+    }
+
+    // Resolve each slot into candidate course codes (GE / ELECTIVE are roles).
+    const resolved = slots.map(slot => ({
+      slot,
+      codes: slot.kind === 'ge'
+        ? shuffle(gePool, rng).slice(0, 6)
+        : slot.kind === 'elective'
+          ? shuffle(pool, rng).slice(0, 30).map(item => item.code)
+          : shuffle(slot.options, rng),
+    }));
+    // Majors claim slots first, then GE, then HK/NSTP: the restrictive subjects
+    // get their pick before the flexible support courses fill the week.
+    resolved.sort((a, b) => {
+      const first = Math.min(...a.codes.map(priorityOf), 9);
+      const second = Math.min(...b.codes.map(priorityOf), 9);
+      return first - second;
+    });
+
+    const subjects = resolved.map((item, index) => String(index));
+    const placementsBySubject = new Map();
+    resolved.forEach((item, index) => {
+      const options = [];
+      for (const code of item.codes) {
+        for (const choice of sectionChoices(byCourse.get(code) || [])) {
+          if (!withinWindow(choice.meetings)) continue;   // hard constraint
+          options.push({
+            code,
+            section: choice.section,
+            entries: choice.entries,
+            meetings: choice.meetings,
+          });
+        }
+      }
+      // Bound the local-repair neighbourhood for large catalogs.
+      placementsBySubject.set(String(index), shuffle(options, rng).slice(0, REPAIR_OPTION_CAP));
+    });
+
+    // Randomized BFS + DFS over a reshuffled search tree. Every press builds a
+    // new tree (random root and child order) and keeps the diverse best leaves.
+    const searchResult = engine === 'pairwise'
+      ? randomizedLookaheadSearch({ subjects, placementsBySubject, rng, budgetMs: timeBudgetMs || 3000, topK: 5 })
+      : randomizedTreeSearch({
+      subjects,
+      placementsBySubject,
+      rng,
+      strategy,
+      maxNodes: fast ? 4000 : 14000,
+      timeBudgetMs: timeBudgetMs || (fast ? 400 : 3000),
+      topK: 5,
+      allowOverlaps,
+      ordering,
+    });
+    const ranked = searchResult.solutions;
+    const method = searchResult.stats.method;
+
+    // Choose randomly among the diverse clean finalists, not only the single
+    // best score, so pressing Create again produces a different usable schedule.
+    const cleanRanked = ranked.filter(item => !item.overlapCount && item.sections?.length);
+    const candidatePool = cleanRanked.length ? cleanRanked : ranked;
+    const chosen = candidatePool.length
+      ? candidatePool[Math.floor(rng() * candidatePool.length)]
+      : greedyFill(resolved, placementsBySubject, rng);
+    if (chosen?.candidate?.length) {
+      const repaired = repairCandidate(chosen.candidate, placementsBySubject, rng);
+      if (repaired && repaired !== chosen.candidate) {
+        chosen.candidate = repaired;
+        chosen.sections = repaired.filter(Boolean).flatMap(place => place.entries);
+        chosen.metrics = scheduleMetrics(chosen.sections);
+      }
+    }
+    const bestSections = chosen.sections;
+    if (!chosen.metrics) chosen.metrics = scheduleMetrics(bestSections);
+
+    if (!bestSections.length) {
+      return { ok: false, reason: 'no-fit', message: `AMIS has no conflict-free ${entry.label} schedule this term.` };
+    }
+    const clashes = conflicts(bestSections);
+    const overlapCount = clashes.length;
+    // Overlaps no longer reject a schedule; they are recorded for the log only.
+    const bestCodes = [...new Set(bestSections.map(item => item.courseCode))];
+    const bestGe = bestCodes.filter(code => GE_SET.has(code));
+    const bestElectives = bestCodes.filter(code => !excluded.has(code) && !GE_SET.has(code));
+    const unplaced = [];
+    for (const slot of slots) {
+      if (slot.kind === 'one') {
+        if (!slot.options.some(code => bestCodes.includes(code))) unplaced.push(slot.options.join(' / '));
+      } else if (slot.kind === 'ge') {
+        if (slots.filter(item => item.kind === 'ge').length > bestGe.length && !unplaced.includes('GE')) unplaced.push('GE');
+      } else if (!unplaced.includes('ELECTIVE')
+        && slots.filter(item => item.kind === 'elective').length > bestElectives.length) {
+        unplaced.push('ELECTIVE');
+      }
+    }
+    return {
+      ok: true,
+      label: entry.label,
+      yearKey: entry.key,
+      track,
+      partial: unplaced.length > 0,
+      unplaced,
+      sections: bestSections.map(({ courseCode, section, type, schedule, roomCode, courseTitle }) => ({
+        courseCode, section, type, schedule: schedule || '', roomCode: roomCode || '', courseTitle: courseTitle || '',
+      })),
+      codes: bestCodes,
+      ge: [...new Set(bestGe)],
+      electives: [...new Set(bestElectives)],
+      alternatives: ranked.length,
+      metrics: chosen.metrics || scheduleMetrics(bestSections),
+      overlapCount,
+      search: {
+        method,
+        generated: searchResult.stats?.generated || 0,
+        feasible: searchResult.stats?.feasible || 0,
+        rootOrder: searchResult.stats?.rootOrder || [],
+        elapsedMs: searchResult.stats?.elapsedMs,
+        finalistCount: ranked.length,
+      },
+    };
+  }
+
+  // One random section for a single subject that fits the supplied meetings.
+  // With `strict`, returns null when every live section clashes instead of
+  // falling back to an overlapping one.
+  function pickFittingSection(code, classes, busy, rng = Math.random, { strict = false } = {}) {
+    const rows = (classes || []).filter(row =>
+      normalize(row.course?.course_code || row.course_code) === normalize(code));
+    if (!rows.length) return null;
+    const choices = shuffle(sectionChoices(rows), rng);
+    if (!choices.length) return null;
+    const meetingList = (busy || []).filter(Boolean);
+    const fitting = choices.filter(choice => fits(choice.meetings, meetingList));
+    const chosen = fitting.length ? fitting[0] : (strict ? null : choices[0]);
+    if (!chosen) return null;
+    return chosen.entries.map(({ courseCode, section, type, schedule, roomCode, courseTitle }) => ({
+      courseCode, section, type, schedule: schedule || '', roomCode: roomCode || '', courseTitle: courseTitle || '',
+    }));
+  }
+
+  function allCurriculumCodes() {
+    return [...CURRICULUM_CODES].sort();
+  }
+
+  const SEM_LABEL = { 1: '1st Sem', 2: '2nd Sem', midyear: 'Midyear', m: 'Midyear' };
+
+  // Curriculum groups for any degree programme in the UPLB programme database.
+  // BSCS keeps the curated 2018 sheet (GE / ELECTIVE / Thesis / SP), every other
+  // programme is grouped from its own majorCourse year/sem data.
+  function groupsForProgram(programCode) {
+    const code = normalize(programCode);
+    if (!code) return [];
+    if (code === 'BSCS') return BSCS_YEARS;
+    const programs = globalThis.UPLB_PROGRAMS;
+    const program = programs?.[code]
+      || Object.values(programs || {}).find(item => normalize(item?.code) === code)
+      || Object.values(programs || {}).find(item => normalize(item?.name) === code);
+    const courses = Array.isArray(program?.majorCourses) ? program.majorCourses : [];
+    if (!courses.length) return [];
+    const groups = new Map();
+    for (const course of courses) {
+      const courseCode = normalize(course?.code);
+      if (!courseCode || /^\d+$/.test(courseCode) || INVALID_CODES.has(courseCode)) continue;
+      const year = Number(course.year) || 0;
+      const sem = String(course.sem || '').toLowerCase();
+      const key = `${year}-${sem}`;
+      if (!groups.has(key)) {
+        groups.set(key, {
+          key, year, sem,
+          label: `${year}${year === 1 ? 'st' : year === 2 ? 'nd' : year === 3 ? 'rd' : 'th'} Year — ${SEM_LABEL[sem] || 'Sem'}`,
+          codes: [],
+        });
+      }
+      const entry = groups.get(key);
+      if (!entry.codes.includes(courseCode)) entry.codes.push(courseCode);
+    }
+    return [...groups.values()].sort((a, b) => (a.year - b.year) || String(a.sem).localeCompare(String(b.sem)));
+  }
+
+  function programName(programCode) {
+    const programs = globalThis.UPLB_PROGRAMS;
+    const program = programs?.[normalize(programCode)]
+      || Object.values(programs || {}).find(item => normalize(item?.name) === normalize(programCode));
+    return program?.name || '';
+  }
+
+  globalThis.GradeSimPlannerSchedule = {
+    BSCS_YEARS,
+    GE_ELECTIVES,
+    CURRICULUM_CODES,
+    allCurriculumCodes,
+    groupsForProgram,
+    programName,
+    priorityOf,
+    buildYearSchedule,
+    pickFittingSection,
+    randomizedTreeSearch,
+    randomizedLookaheadSearch,
+    exportPairCache,
+    importPairCache,
+    collectSchedules,
+    randomizedRepairSearch,
+    candidateAssessment,
+    strictlyValidCandidate,
+    bruteForceSchedules,
+    rankDiverse,
+    scheduleMetrics,
+    withinWindow,
+    WEIGHTS,
+    conflicts,
+    sectionChoices,
+    meetingsOf,
+    repairCandidate,
+  };
+})();

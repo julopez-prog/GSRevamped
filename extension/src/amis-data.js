@@ -26,13 +26,18 @@
   }
 
   const dates = row => (row?.class_dates || []).map(({ date, start_time, end_time }) => ({ date, start_time, end_time }));
-  const offering = row => ({
-    course: { course_code: row.course?.course_code || row.course_code, title: row.course?.title },
-    id: row.id, section: row.section, type: row.type, term_id: row.term_id, facility_id: row.facility_id,
-    class_dates: dates(row), active_class_size: row.active_class_size, max_class_size: row.max_class_size,
-    parent: row.parent && { id: row.parent.id, section: row.parent.section, type: row.parent.type,
-      term_id: row.parent.term_id, facility_id: row.parent.facility_id, class_dates: dates(row.parent) },
-  });
+  const offering = row => {
+    const compact = {
+      course: { course_code: row.course?.course_code || row.course_code, title: row.course?.title },
+      id: row.id, section: row.section, type: row.type, term_id: row.term_id, facility_id: row.facility_id,
+      class_dates: dates(row),
+    };
+    if (row.parent) {
+      compact.parent = { id: row.parent.id, section: row.parent.section, type: row.parent.type,
+        term_id: row.parent.term_id, facility_id: row.parent.facility_id, class_dates: dates(row.parent) };
+    }
+    return compact;
+  };
 
   function meetingDays(value) {
     let text = normalize(value)
@@ -81,6 +86,36 @@
     return meetings;
   }
 
+  // A lecture and its lab/recit are one enrollment unit; they must not be
+  // reported as two subjects overlapping each other.
+  const sectionParent = value => {
+    const section = normalize(value);
+    const hyphenated = section.match(/^(.+)-\d+[A-Z]+$/);
+    if (hyphenated?.[1]) return hyphenated[1];
+    const compactLab = section.match(/^(.+)\dL$/);
+    if (compactLab?.[1]) return compactLab[1];
+    if (section.endsWith('R') && section.length > 1) return section.slice(0, -1);
+    return null;
+  };
+
+  const sectionUnit = value => {
+    const section = normalize(value);
+    const parent = sectionParent(section);
+    if (!parent) return section;
+    return parent.replace(/\d+$/, '') || parent;
+  };
+
+  const sameUnitPair = (a, b) => {
+    if (a === b) return true;
+    const parentA = sectionParent(a);
+    const parentB = sectionParent(b);
+    if (parentA && parentA === b) return true;
+    if (parentB && parentB === a) return true;
+    // Two different child alternatives of one lecture are not one unit.
+    if (parentA && parentB && parentA === parentB) return false;
+    return sectionUnit(a) === sectionUnit(b);
+  };
+
   function scheduleConflicts(courses, offerings, term) {
     const sessions = [];
     const missing = [];
@@ -90,12 +125,14 @@
         const section = normalize(rawSection);
         if (!code || !section) continue;
         const dates = [];
+        let matchedRow = false;
         for (const row of offerings || []) {
           const rowCode = normalize(row?.course?.course_code || row?.course_code);
           if (rowCode !== code || (term != null && row?.term_id != null && String(row.term_id) !== String(term))) continue;
-          if (normalize(row.section) === section) dates.push(...(row.class_dates || []));
+          if (normalize(row.section) === section) { matchedRow = true; dates.push(...(row.class_dates || [])); }
           if (normalize(row.parent?.section) === section &&
               (term == null || row.parent?.term_id == null || String(row.parent.term_id) === String(term))) {
+            matchedRow = true;
             dates.push(...(row.parent.class_dates || []));
           }
         }
@@ -111,7 +148,9 @@
           seen.add(key);
           found.push({ courseCode: code, section, days, start, end });
         }
-        if (!found.length) missing.push({ courseCode: code, section });
+        // A TBA row exists but has no usable time: that is not missing AMIS data,
+        // so it must not trigger the visual-overlap fallback.
+        if (!found.length && !matchedRow) missing.push({ courseCode: code, section });
         sessions.push(...found);
       }
     }
@@ -120,6 +159,7 @@
     for (let i = 0; i < sessions.length; i++) {
       for (let j = i + 1; j < sessions.length; j++) {
         const a = sessions[i], b = sessions[j];
+        if (a.courseCode === b.courseCode && sameUnitPair(a.section, b.section)) continue;
         const days = a.days.filter(day => b.days.includes(day));
         if (days.length && a.start < b.end && b.start < a.end) {
           conflicts.push({ first: a, second: b, days, start: Math.max(a.start, b.start), end: Math.min(a.end, b.end) });
@@ -129,5 +169,8 @@
     return { conflicts, missing };
   }
 
-  globalThis.GradeSimAmis = { key, instructors, offering, meetingsFromText, scheduleConflicts, maxAge: 60 * 60 * 1000 };
+  globalThis.GradeSimAmis = {
+    key, instructors, offering, meetingsFromText, scheduleConflicts, meetingDays, minutes,
+    maxAge: 60 * 60 * 1000,
+  };
 })();

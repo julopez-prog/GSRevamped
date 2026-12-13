@@ -7,6 +7,7 @@
   const APPLY_STORAGE_KEY = 'amisApplySchedule';
   const APPLY_NOTICE_KEY = 'amisApplyNotice';
   const WAIT_MESSAGE = 'Please wait for the program to apply your schedule. Do not close or refresh.';
+  const APPLY_STALE_MS = 3 * 60 * 1000;
   const DONE_MESSAGE = 'New schedule application done.';
   const REMOVAL_PAUSED_MESSAGE = 'Existing AMIS courses removed. Course addition is paused while removal is being tested.';
   const ADD_PHASE_ENABLED = true;
@@ -17,10 +18,15 @@
   const LAST_TAB_KEY = 'amisPlannerTab';
   const BASE = 'https://api-amis.uplb.edu.ph/api';
   const data = globalThis.GradeSimAmis;
-  let pending = null;
+  let localPending = null;
   let live = null;
-  void chrome.storage.local.remove('amisInstructors');
+  // The class cache must survive AMIS page loads: schedule generation on the
+  // planner reads it, so wiping it here emptied every schedule run.
   let previousToken = localStorage.getItem('auth._token.local');
+  let liveSender = null;
+  chrome.storage.onChanged?.addListener((changes, areaName) => {
+    if (areaName === 'local' && changes.amisInstructors) liveSender?.();
+  });
 
   async function get(path) {
     const token = localStorage.getItem('auth._token.local');
@@ -30,16 +36,17 @@
     if (session) headers['X-Session-Id'] = session;
     const response = await fetch(`${BASE}${path}`, { headers, credentials: 'include', signal: AbortSignal.timeout(30000) });
     if (response.status === 401 || response.status === 403) {
-      await chrome.storage.local.remove('amisInstructors');
       throw new Error('Log in to AMIS, then try again.');
     }
-    if (!response.ok) throw new Error('AMIS couldnâ€™t load the classes. Try again.');
+    if (!response.ok) throw new Error('AMIS couldn’t load the classes. Try again.');
     return response.json();
   }
 
-  async function fetchInstructors(term) {
+  // Compatibility fallback only. The normal refresh runs in the service
+  // worker so the multi-megabyte class list never blocks this page.
+  async function fetchInstructorsLocally(term) {
+    const started = Date.now();
     const token = localStorage.getItem('auth._token.local');
-    await chrome.storage.local.remove('amisInstructors');
     const names = Object.create(null);
     const classes = [];
     for (let page = 1; ; page++) {
@@ -57,16 +64,85 @@
       await new Promise(resolve => setTimeout(resolve, 400));
     }
     if (token !== localStorage.getItem('auth._token.local')) throw new Error('Your AMIS session changed. Try again.');
-    live = { term: Number(term), classes };
-    await chrome.storage.local.set({ amisInstructors: { term: String(term), fetchedAt: Date.now(), names, classes } });
-    return { ok: true };
+    const fetchedAt = Date.now();
+    live = { term: Number(term), classes, fetchedAt };
+    // Only replace the cache after every page succeeded. Removing it first
+    // emptied the planner whenever a refresh failed.
+    await chrome.storage.local.set({ amisInstructors: { term: String(term), fetchedAt, names, classes } });
+    return { ok: true, count: classes.length, ms: Date.now() - started, source: 'local' };
   }
 
-  function refresh(term) {
+  function refreshLocally(term) {
     if (!Number.isSafeInteger(Number(term)) || Number(term) < 1000 || Number(term) > 9999) return Promise.resolve({ ok: false, error: 'Choose a valid term.' });
-    if (pending) return Promise.resolve({ ok: false, error: 'AMIS is still refreshing. Try again shortly.' });
-    pending = fetchInstructors(term).catch(error => ({ ok: false, error: error.message })).finally(() => { pending = null; });
-    return pending;
+    if (localPending) return Promise.resolve({ ok: false, error: 'AMIS is still refreshing. Try again shortly.' });
+    localPending = fetchInstructorsLocally(term).catch(error => ({ ok: false, error: error.message })).finally(() => { localPending = null; });
+    return localPending;
+  }
+
+  function classCredentials() {
+    const token = localStorage.getItem('auth._token.local');
+    if (!token || token === 'false') return null;
+    return { token, sessionId: localStorage.getItem('x-session-id') || '' };
+  }
+
+  async function requestClassRefresh(term, { wait = true } = {}) {
+    const credentials = classCredentials();
+    if (!credentials) return { ok: false, error: 'Log in to AMIS, then try again.' };
+    try {
+      const result = await chrome.runtime.sendMessage({ type: 'AMIS_INSTRUCTORS_REFRESH', term, wait, ...credentials });
+      if (result) return result;
+    } catch { /* Extension reloaded: use the bounded local fallback. */ }
+    return refreshLocally(term);
+  }
+
+  // Let the page finish its own boot before competing for AMIS bandwidth.
+  function pageIdle() {
+    return new Promise(resolve => {
+      if (!document?.readyState) { resolve(); return; }
+      const start = () => {
+        if (typeof requestIdleCallback === 'function') requestIdleCallback(() => resolve(), { timeout: 800 });
+        else setTimeout(resolve, 250);
+      };
+      if (document.readyState === 'complete') start();
+      else if (typeof addEventListener === 'function') addEventListener('load', start, { once: true });
+      else start();
+    });
+  }
+
+  // Fetch the class list on every full AMIS page load: a refreshed tab or a
+  // newly opened AMIS tab is the default trigger. No one-hour freshness skip.
+  async function activeTermId() {
+    try {
+      const payload = await get('/scheduled-features/student_enlistment?role=student');
+      const term = Number(payload?.activeTerm?.term_id || payload?.nextSchedule?.term_id);
+      return Number.isSafeInteger(term) ? term : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function autoRefreshClassesOnLoad() {
+    try {
+      await pageIdle();
+      // Do not compete with a schedule application that is using AMIS right now.
+      const apply = await chrome.storage.local.get('amisApplySchedule').catch(() => null);
+      if (apply?.amisApplySchedule?.active) return;
+      const term = await activeTermId();
+      if (!term) return;
+      const started = Date.now();
+      const result = await requestClassRefresh(term, { wait: true });
+      try {
+        console.info('[GradeSim] AMIS class auto-refresh', {
+          term,
+          trigger: 'amis-tab-load',
+          ok: Boolean(result?.ok),
+          reason: result?.ok ? 'updated' : (result?.error || 'background unavailable'),
+          count: result?.count ?? 0,
+          ms: result?.ms ?? Date.now() - started,
+          source: result?.source || 'background',
+        });
+      } catch { /* optional */ }
+    } catch { /* AMIS not logged in yet */ }
   }
 
   let applyRunning = false;
@@ -74,6 +150,25 @@
   let applyState = null;
   let dialogControls = null;
   let dialogControlState = new Map();
+  let applyHeartbeat = null;
+
+  // While the run is alive, tell the planner it is alive. A closed AMIS tab or
+  // a crashed run stops the heartbeat, and the planner unlocks itself instead
+  // of showing the red overlay forever.
+  function startApplyHeartbeat() {
+    if (applyHeartbeat) return;
+    const beat = () => {
+      try { chrome.storage.local.set({ amisApplyHeartbeat: Date.now() }); } catch { /* optional */ }
+    };
+    beat();
+    applyHeartbeat = setInterval(beat, 5000);
+  }
+
+  function stopApplyHeartbeat() {
+    if (applyHeartbeat) clearInterval(applyHeartbeat);
+    applyHeartbeat = null;
+    try { chrome.storage.local.remove('amisApplyHeartbeat'); } catch { /* optional */ }
+  }
 
   const normalizeText = value => String(value || '').trim().replace(/\s+/g, ' ').toUpperCase();
 
@@ -1472,6 +1567,7 @@
     }
     try { console.info(`[GradeSim] Schedule applied in ${Date.now() - (Number(state.startedAt) || Date.now())} ms.`); } catch { /* Logging is optional. */ }
     applyRunning = false;
+    stopApplyHeartbeat();
     await chrome.storage.local.remove(APPLY_STORAGE_KEY);
     applyState = null;
     showApplyOverlay(false);
@@ -1481,6 +1577,7 @@
 
   async function failApplySchedule(error, state) {
     applyRunning = false;
+    stopApplyHeartbeat();
     const message = error instanceof Error ? error.message : 'Schedule application failed. Check AMIS and try again.';
     const recoverable = { ...state, active: false, status: 'failed', message, updatedAt: Date.now() };
     applyState = recoverable;
@@ -1494,6 +1591,7 @@
 
   async function finishRemovalPhase(state) {
     applyRunning = false;
+    stopApplyHeartbeat();
     const finished = {
       ...state,
       active: false,
@@ -1539,6 +1637,7 @@
   async function runApplySchedule(state) {
     if (applyRunning) return;
     applyRunning = true;
+    startApplyHeartbeat();
     let progress = state;
     showApplyOverlay(true, WAIT_MESSAGE);
     try {
@@ -1592,8 +1691,33 @@
   }
 
   async function resumeApplySchedule() {
-    const stored = await chrome.storage.local.get([APPLY_STORAGE_KEY, APPLY_NOTICE_KEY]).catch(() => ({}));
+    const stored = await chrome.storage.local
+      .get([APPLY_STORAGE_KEY, APPLY_NOTICE_KEY, 'amisApplyHeartbeat'])
+      .catch(() => ({}));
     const state = stored?.[APPLY_STORAGE_KEY];
+    const stamp = Math.max(
+      Number(state?.heartbeatAt) || 0,
+      Number(state?.updatedAt) || 0,
+      Number(state?.startedAt) || 0,
+      Number(stored?.amisApplyHeartbeat) || 0,
+    );
+    // An abandoned run must never resume days later and remove the schedule.
+    if (state?.active && (!stamp || Date.now() - stamp > APPLY_STALE_MS)) {
+      const stale = {
+        ...state,
+        active: false,
+        status: 'failed',
+        message: 'The previous apply to AMIS did not finish. Nothing was changed.',
+      };
+      applyState = stale;
+      showApplyOverlay(false);
+      await chrome.storage.local.set({
+        [APPLY_STORAGE_KEY]: stale,
+        [APPLY_NOTICE_KEY]: { message: stale.message, error: true, at: Date.now() },
+      }).catch(() => {});
+      showApplyNotice(stale.message, true);
+      return;
+    }
     if (state?.active && location.origin === AMIS_ORIGIN && /^\/student\/enrollment\/?$/.test(location.pathname)) {
       showApplyOverlay(true, WAIT_MESSAGE);
       void runApplySchedule(state);
@@ -1603,8 +1727,14 @@
   }
 
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
+    if (message?.type === 'AMIS_CLASS_CREDENTIALS') {
+      const credentials = classCredentials();
+      reply(credentials ? { ok: true, ...credentials, term: message.term } : { ok: false, error: 'Log in to AMIS, then try again.' });
+      return false;
+    }
     if (message?.type === 'FETCH_INSTRUCTORS') {
-      refresh(message.term).then(reply);
+      // Legacy path for an already-open tab with an older background worker.
+      refreshLocally(message.term).then(reply);
       return true;
     }
     if (message?.type === 'RESUME_AMIS_APPLY') {
@@ -1633,7 +1763,13 @@
     if (token !== previousToken) {
       previousToken = token;
       live = null;
-      chrome.storage.local.remove('amisInstructors');
+      if (token && token !== 'false') {
+        // A login is a new AMIS session: refresh the class list by default.
+        void autoRefreshClassesOnLoad();
+      } else {
+        chrome.storage.local.remove(['amisInstructors', 'amisClassRefresh']);
+        try { chrome.runtime.sendMessage?.({ type: 'AMIS_CLASS_CREDENTIALS', token: '' })?.catch?.(() => {}); } catch { /* optional */ }
+      }
     }
     launcher.hidden = !token || token === 'false';
   }, 2000);
@@ -1717,12 +1853,29 @@
     let roomTbaFrame = null;
     let gradesimReady = false;
     let roomTbaReady = false;
+    let livePosted = 0;
     let pendingGradeSimTake = null;
     let pendingRoomTbaImport = null;
-    const sendLive = () => {
-      if (!roomTbaReady || live?.term !== currentTerm || !roomTbaFrame?.contentWindow) return;
-      roomTbaFrame.contentWindow.postMessage({ type: 'ROOM_TBA_LIVE_CLASSES', ...live }, ROOM_TBA_ORIGIN);
+    const sendLive = async () => {
+      if (!roomTbaReady || !roomTbaFrame?.contentWindow) return;
+      let payload = live && String(live.term) === String(currentTerm) ? live : null;
+      if (!payload) {
+        try {
+          const stored = await chrome.storage.local.get('amisInstructors');
+          const cache = stored?.amisInstructors;
+          if (cache?.classes?.length && String(cache.term) === String(currentTerm)) {
+            payload = { term: Number(cache.term), classes: cache.classes, fetchedAt: cache.fetchedAt };
+          }
+        } catch { return; }
+      }
+      if (!payload) return;
+      // Switching tabs and the frame-ready event must not clone the class list
+      // twice; one post per fetch is enough.
+      if (payload.fetchedAt && livePosted === payload.fetchedAt) return;
+      if (payload.fetchedAt) livePosted = payload.fetchedAt;
+      roomTbaFrame.contentWindow.postMessage({ type: 'ROOM_TBA_LIVE_CLASSES', term: payload.term, classes: payload.classes }, ROOM_TBA_ORIGIN);
     };
+    liveSender = () => { if (activeTab === 'room-tba') void sendLive(); };
     let gradesimNewTabUrl = buildGradeSimUrl();
     let roomTbaNewTabUrl = buildRoomTbaUrl({
       term: currentTerm,
@@ -1776,11 +1929,11 @@
       if (tab === 'gradesim') {
         return gradesimReady
           ? 'Course planner ready. Your grades and plan stay in your browser.'
-          : 'Loading course planner. If it doesnâ€™t appear, open it in a new tab.';
+          : 'Loading course planner. If it doesn’t appear, open it in a new tab.';
       }
       return roomTbaReady
         ? 'Your plan is saved on this device. AMIS enlistment stays under your control.'
-        : 'Loading class schedule. If it doesnâ€™t appear, open it in a new tab.';
+        : 'Loading class schedule. If it doesn’t appear, open it in a new tab.';
     }
 
     function mountGradeSim(handoff) {
@@ -1823,7 +1976,9 @@
       status.textContent = statusFor(activeTab);
 
       if (persist) void chrome.storage.local.set({ [LAST_TAB_KEY]: activeTab }).catch(() => {});
-      if (!isGradeSim && validTerm(currentTerm)) void refresh(currentTerm).then(sendLive);
+      // Opening the Class schedule tab uses the cache. A full AMIS refresh on
+      // every tab switch was another multi-second wait for no new data.
+      if (!isGradeSim && validTerm(currentTerm)) void sendLive();
     }
 
     tabGradeSim.addEventListener('click', () => setActiveTab('gradesim'));
@@ -1942,7 +2097,7 @@
     };
 
     window.addEventListener('message', onMessage);
-      dialog.addEventListener('close', () => launcher.focus());
+      dialog.addEventListener('close', () => { liveSender = null; launcher.focus(); });
     dialogControls = [tabGradeSim, tabRoomTba, fallback, close];
     if (isApplyingLock) showApplyOverlay(true, applyState?.message || WAIT_MESSAGE);
     panel.append(header, status, frames);
@@ -1951,8 +2106,9 @@
     setActiveTab(activeTab, { persist: false });
     dialog.showModal();
     launcher.disabled = false;
-    if (validTerm(currentTerm)) void refresh(currentTerm).then(sendLive);
+    if (validTerm(currentTerm)) void sendLive();
   });
 
   void resumeApplySchedule();
+  void autoRefreshClassesOnLoad();
 })();
