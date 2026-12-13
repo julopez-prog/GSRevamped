@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          "extension/src/popup.html"
+        ],
+        "createdAt": "2026-12-11T09:26:23.450Z",
+        "reason": "Agent: tab labels are vertically centered within 40px buttons; the parent border and active underline intentionally share the bottom edge."
+      }
+    ]
+  }
+}

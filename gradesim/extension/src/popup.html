@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Elbi GradeSim</title>
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="popup.css">
+  <script src="components.js"></script>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <img class="plumbob" src="plumbob.svg" alt="">
+      <div class="brand">
+        <h1><a href="https://gradesim.uplb.tools" target="_blank" rel="noopener">Elbi GradeSim</a></h1>
+        <span class="byline">by UPLB Tools</span>
+      </div>
+      <div class="header-actions">
+        <button id="helpBtn" class="theme-toggle" type="button" aria-haspopup="dialog" aria-label="Help" title="Help"><span data-icon="help"></span></button>
+        <button id="openTabBtn" class="header-btn primary" type="button" title="Open the GradeSim web app"><span data-icon="external"></span>Web app</button>
+        <button id="themeToggle" class="theme-toggle" type="button" aria-label="Theme, system" title="Theme, system"></button>
+      </div>
+    </header>
+
+    <div id="syncNotice" role="status"></div>
+    <div id="termsNotice"></div>
+    <div id="updateNotice" role="status"></div>
+
+    <div id="loading" class="loading" role="status">
+      <p>Loading your grades</p>
+      <p class="hint">Reading the grades saved in this browser.</p>
+    </div>
+
+    <div id="noData" class="no-data hidden">
+      <p class="no-data-title">No grades yet</p>
+      <p id="noDataHint" class="hint">Log in to AMIS in a tab, then press Refresh.</p>
+      <div class="no-data-actions">
+        <button id="refreshBtn" class="btn btn-primary" type="button">Refresh</button>
+        <a href="https://amis.uplb.edu.ph" target="_blank" rel="noopener">Open AMIS</a>
+      </div>
+    </div>
+
+    <div id="mainContent" class="hidden">
+      <div class="tab-layout-grid">
+        <div class="sidebar-column">
+          <section class="card program-selector">
+            <label for="programSelect" id="programLabel">Your program</label>
+            <select id="programSelect"></select>
+            <div id="majorTopRow" class="major-top" hidden>
+              <label for="majorTopSelect" id="majorTopLabel">Specialization</label>
+              <select id="majorTopSelect"></select>
+            </div>
+          </section>
+        </div>
+
+        <div class="content-column">
+          <div class="tabs" aria-label="Sections">
+            <button class="tab active" type="button" data-tab="grades">Grades</button>
+            <button class="tab" type="button" data-tab="whatif">Target</button>
+            <button class="tab" type="button" data-tab="planner">Planner</button>
+            <button class="tab" type="button" data-tab="wrapped">Wrapped</button>
+          </div>
+
+          <section id="gradesTab" class="tab-content">
+              <section class="gwa-section" aria-labelledby="gwaHeading">
+                <h2 id="gwaHeading">GWA <span id="currentGWA" class="gwa-value">--.--</span></h2>
+                <div id="latestSemGwa" class="latest-sem-gwa"></div>
+                <div id="honorStatus" class="honor-status"></div>
+                <p id="honorsNeed"></p>
+                <p class="disclaimer">This is an unofficial estimate. Check it with the OUR.</p>
+                <div id="gwaStats" class="gwa-stats"></div>
+                <div id="honorsGwa" class="gwa-stats"></div>
+              </section>
+
+            <div class="view-toggle" role="group" aria-label="Group grades">
+              <button class="view-btn active" type="button" data-view="semester" aria-pressed="true">By sem</button>
+              <button class="view-btn" type="button" data-view="year" aria-pressed="false">By year</button>
+            </div>
+            <div class="grades-actions">
+              <button id="pickExclusions" class="btn-text pick-exclusions" type="button" aria-pressed="false">Leave courses out of the GWA</button>
+              <button id="shareGwaBtn" class="btn-text share-gwa-btn" type="button" aria-expanded="false" hidden>Share GWA card</button>
+            </div>
+            <div id="simpleCardPanel" class="card simple-card-panel" hidden>
+              <div class="simple-card-head">
+                <strong>Shareable GWA card</strong>
+                <button id="simpleCardClose" class="btn-text" type="button">Close</button>
+              </div>
+              <canvas id="simpleCardCanvas" class="simple-card-canvas" role="img" aria-label="GWA story card preview"></canvas>
+              <label for="simpleCardName">Name on the card</label>
+              <input id="simpleCardName" type="text" maxlength="60">
+              <label for="simpleCardScope">What to show</label>
+              <select id="simpleCardScope"></select>
+              <label for="simpleCardShow">GWA on the card</label>
+              <select id="simpleCardShow"></select>
+              <label for="simpleCardPhotoFile">Your photo</label>
+              <input id="simpleCardPhotoFile" type="file" accept="image/*">
+              <button id="simpleCardPhotoRemove" class="btn btn-secondary" type="button" hidden>Remove photo</button>
+              <p id="simpleCardPhotoError" role="alert"></p>
+              <button id="simpleCardSave" class="btn btn-primary btn-sm" type="button"><span data-icon="download"></span>Save story card</button>
+            </div>
+            <div class="grades-list" id="gradesList"></div>
+          </section>
+
+          <section id="whatifTab" class="tab-content" hidden>
+            <div id="whatifQuality"></div>
+            <p id="whatifNow" class="hint whatif-now"></p>
+            <div id="whatifResults" class="card whatif-results" aria-live="polite"></div>
+
+            <fieldset class="honor-fieldset">
+              <legend>Target</legend>
+              <div class="honor-options">
+                <label class="choice">
+                  <input type="radio" name="targetHonor" value="1.20">
+                  <span class="choice-label"><strong>Summa cum laude</strong><small>1.20 or better</small></span>
+                </label>
+                <label class="choice">
+                  <input type="radio" name="targetHonor" value="1.45">
+                  <span class="choice-label"><strong>Magna cum laude</strong><small>1.45 or better</small></span>
+                </label>
+                <label class="choice">
+                  <input type="radio" name="targetHonor" value="1.75">
+                  <span class="choice-label"><strong>Cum laude</strong><small>1.75 or better</small></span>
+                </label>
+                <label class="choice">
+                  <input type="radio" name="targetHonor" value="custom">
+                  <span class="choice-label">
+                    <strong>Custom</strong>
+                    <input type="number" id="customGWA" step="0.01" min="1.00" max="5.00" placeholder="1.50" aria-label="Custom target GWA">
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+
+            <details class="card whatif-more">
+              <summary><span id="whatifMoreLabel">Track and substitutions</span><span data-icon="chevron"></span></summary>
+              <div class="track-selector" id="trackSelector">
+                <h3>Your track</h3>
+                <div id="trackInfo"></div>
+                <div class="track-options" id="trackOptions" role="radiogroup" aria-label="Track"></div>
+              </div>
+
+              <div class="track-selector" id="specSelector" hidden>
+                <h3 id="specHeading">Your specialization</h3>
+                <div class="sub-field">
+                  <label for="specSelect" id="specLabel">Field of specialization</label>
+                  <select id="specSelect"></select>
+                </div>
+                <div id="specCourses" class="spec-courses"></div>
+              </div>
+
+              <div class="substitutions-container" id="substitutionsContainer">
+                <h3>Course substitutions</h3>
+                <div id="substitutionsList" class="substitutions-list"></div>
+                <div class="add-sub-box">
+                  <div class="sub-field">
+                    <label for="subRequired">Required course</label>
+                    <select id="subRequired"></select>
+                  </div>
+                  <div class="sub-field">
+                    <label for="subTaken">Covered by</label>
+                    <select id="subTaken"></select>
+                  </div>
+                  <div id="subNotice" aria-live="polite"></div>
+                  <button id="addSubBtn" class="btn btn-secondary btn-sm" type="button">Apply substitution</button>
+                </div>
+              </div>
+            </details>
+          </section>
+
+          <section id="plannerTab" class="tab-content" hidden>
+            <h3>Course planner</h3>
+            <p class="hint">The planner shows when you can graduate and what a failed course costs. It opens on gradesim.uplb.tools with your grades.</p>
+            <button id="openPlannerBtn" class="btn btn-primary" type="button">Open planner</button>
+            <div id="enlistedBox" hidden>
+              <h3>Your classes</h3>
+              <p id="enlistedHint" class="hint"></p>
+              <button id="openClassesBtn" class="btn btn-secondary" type="button">See my classes in Room TBA</button>
+            </div>
+          </section>
+
+          <section id="wrappedTab" class="tab-content" hidden>
+            <div class="wrapped-container">
+              <div id="wrappedPanel" class="card wrapped-panel" aria-live="polite"></div>
+              <div class="wrapped-nav">
+                <button id="wrappedPrev" class="btn btn-secondary btn-sm" type="button" disabled><span data-icon="prev"></span>Previous</button>
+                <span id="wrappedProgress" class="wrapped-progress">1 of 5</span>
+                <button id="wrappedNext" class="btn btn-secondary btn-sm" type="button">Next<span data-icon="next"></span></button>
+              </div>
+              <button id="wrappedExport" class="btn btn-primary wrapped-export" type="button">Save this card</button>
+              <div id="wrappedId" class="wrapped-id" hidden>
+                <label class="wrapped-sem" for="wrappedSem">Sem</label>
+                <select class="wrapped-sem" id="wrappedSem"></select>
+                <label class="wrapped-style" for="wrappedCard">Card</label>
+                <select class="wrapped-style" id="wrappedCard"></select>
+                <label class="wrapped-name" for="wrappedName">Your name on the card</label>
+                <input class="wrapped-name" id="wrappedName" type="text" maxlength="40" autocomplete="name">
+                <label class="wrapped-gwa" for="wrappedShow">GWA on the card</label>
+                <select class="wrapped-gwa" id="wrappedShow"></select>
+                <label class="wrapped-check wrapped-photo"><input id="wrappedPhoto" type="checkbox" checked>Show my photo spot</label>
+                <label class="wrapped-photo-file" for="wrappedPhotoFile">Your photo</label>
+                <input class="wrapped-photo-file" id="wrappedPhotoFile" type="file" accept="image/*">
+                <button id="wrappedPhotoRemove" class="btn btn-secondary" type="button" hidden>Remove photo</button>
+                <p id="wrappedPhotoError" role="alert"></p>
+                <p id="wrappedPhotoHint" class="hint wrapped-photo-file" role="status">Your photo stays here until you close GradeSim. It’s included when you save the card.</p>
+              </div>
+              <p id="wrappedAmisHint" class="hint" hidden>Open AMIS so GradeSim reads your grades there, and your cards get the From AMIS mark.</p>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div class="data-actions-footer">
+      <button id="exportBtn" class="header-btn" type="button" title="Save your grades and settings to a file"><span data-icon="download"></span>Save a file</button>
+      <button id="importBtn" class="header-btn" type="button" title="Load grades and settings from a file you saved"><span data-icon="upload"></span>Load a file</button>
+      <input type="file" id="importFile" accept=".json" hidden>
+    </div>
+    <div id="dataNotice" aria-live="polite"></div>
+  </div>
+
+  <dialog id="helpDialog" class="modal help-modal" aria-labelledby="helpTitle">
+    <div class="modal-header">
+      <h2 id="helpTitle">How to use Elbi GradeSim</h2>
+      <button class="btn-icon modal-close" type="button" data-close aria-label="Close"><span data-icon="x"></span></button>
+    </div>
+    <div class="modal-body">
+      <div class="help-item">
+        <span class="help-icon"><span data-icon="eyeOff"></span></span>
+        <div class="help-text">
+          <strong>Leave a course out of your GWA</strong>
+          <p>Press Leave courses out of the GWA above your grades, then pick a course to drop it from the calculation, for example a course from a program you shifted out of. NSTP, HK and PE never count, and grades like INC and DRP are skipped on their own.</p>
+        </div>
+      </div>
+      <div class="help-item">
+        <span class="help-icon"><span data-icon="award"></span></span>
+        <div class="help-text">
+          <strong>Scholar status</strong>
+          <p>A sem shows University Scholar at 1.45 or better, College Scholar at 1.75 or better, and Honor Roll at 2.00 or better, when you carried at least 15 units with no 4.00, 5.00 or INC.</p>
+        </div>
+      </div>
+      <div class="help-item">
+        <span class="help-icon"><span data-icon="target"></span></span>
+        <div class="help-text">
+          <strong>Target Latin honors</strong>
+          <p>In the Target tab, pick a Latin honor such as cum laude. GradeSim shows the average grade you need in your remaining units to reach it.</p>
+        </div>
+      </div>
+      <div class="help-item">
+        <span class="help-icon"><span data-icon="download"></span></span>
+        <div class="help-text">
+          <strong>Save or load a file</strong>
+          <p>Save a file puts your grades and settings in a file. Load a file brings them back later or on another device.</p>
+        </div>
+      </div>
+      <div class="help-item">
+        <span class="help-icon"><span data-icon="trash"></span></span>
+        <div class="help-text">
+          <strong>Clear my data</strong>
+          <p>Delete your grades and every setting GradeSim saved in this browser. Save a file first if you want a copy.</p>
+          <button id="clearDataBtn" class="btn btn-danger btn-sm" type="button">Clear my data</button>
+        </div>
+      </div>
+      <div class="help-item">
+        <span class="help-icon"><span data-icon="sparkles"></span></span>
+        <div class="help-text">
+          <strong>Elbi GradeSim Wrapped</strong>
+          <p>Wrapped is a short recap of your grades so far. You can save any card for an Instagram story.</p>
+        </div>
+      </div>
+      <div class="help-item">
+        <span class="help-icon"><span data-icon="list"></span></span>
+        <div class="help-text">
+          <strong>UP grading system</strong>
+          <dl class="legend-grid">
+            <div class="legend-item"><dt>1.0</dt><dd>Excellent</dd></div>
+            <div class="legend-item"><dt>1.25</dt><dd>Excellent</dd></div>
+            <div class="legend-item"><dt>1.5</dt><dd>Very good</dd></div>
+            <div class="legend-item"><dt>1.75</dt><dd>Very good</dd></div>
+            <div class="legend-item"><dt>2.0</dt><dd>Good</dd></div>
+            <div class="legend-item"><dt>2.25</dt><dd>Good</dd></div>
+            <div class="legend-item"><dt>2.5</dt><dd>Satisfactory</dd></div>
+            <div class="legend-item"><dt>2.75</dt><dd>Satisfactory</dd></div>
+            <div class="legend-item"><dt>3.0</dt><dd>Passed</dd></div>
+            <div class="legend-item"><dt>4.0</dt><dd>Conditional</dd></div>
+            <div class="legend-item"><dt>5.0</dt><dd>Failed</dd></div>
+            <div class="legend-item"><dt>INC</dt><dd>Incomplete</dd></div>
+            <div class="legend-item"><dt>DRP</dt><dd>Dropped</dd></div>
+            <div class="legend-item"><dt>S</dt><dd>Satisfactory</dd></div>
+            <div class="legend-item"><dt>U</dt><dd>Unsatisfactory</dd></div>
+            <div class="legend-item"><dt>P</dt><dd>Passed</dd></div>
+            <div class="legend-item"><dt>F</dt><dd>Failed</dd></div>
+          </dl>
+        </div>
+      </div>
+      <div class="help-item">
+        <span class="help-icon"><span data-icon="external"></span></span>
+        <div class="help-text">
+          <strong>Still stuck?</strong>
+          <p><a href="https://github.com/uplbtools/gradesim/discussions/categories/q-a" target="_blank" rel="noopener">Ask on GitHub</a> and we'll answer there.</p>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="termsDialog" class="modal" aria-labelledby="termsTitle">
+    <div class="modal-header centered">
+      <h2 id="termsTitle">Elbi GradeSim</h2>
+      <p>Terms of Use and Privacy Notice</p>
+      <button id="closeTermsBtn" class="btn-icon modal-close" type="button" data-close aria-label="Close"><span data-icon="x"></span></button>
+    </div>
+    <div class="modal-body">
+      <div class="terms-section">
+        <h3>About this tool</h3>
+        <p>Elbi GradeSim is an independent student-made browser extension for <strong>UP Los Baños</strong> students to track and simulate their GWA. It isn't affiliated with, endorsed by, or connected to the University of the Philippines (UP) System, UPLB, or the UPLB AMIS portal.</p>
+      </div>
+      <div class="terms-section">
+        <h3>1. Privacy and data</h3>
+        <p>Your academic data stays on your device. Nothing is collected or sent anywhere, and there are no analytics or external servers.</p>
+      </div>
+      <div class="terms-section">
+        <h3>2. Saved on your device</h3>
+        <p>All grade data is saved only inside your browser. Uninstalling the extension or clearing your browser data permanently removes your stored grades.</p>
+      </div>
+      <div class="terms-section">
+        <h3>3. Accuracy</h3>
+        <p>All GWA calculations and target simulations are unofficial estimates. They may not account for incomplete (INC), dropped (DRP), or deferred grades. Always check your official records with the UPLB Office of the University Registrar (OUR).</p>
+      </div>
+      <div class="terms-section">
+        <h3>4. Responsibility and IP</h3>
+        <p>You're responsible for what you do with this tool, and the developer assumes no liability. UP and UPLB marks belong to the UP System and appear here only to name the university.</p>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-primary" type="button" data-close>Close</button>
+    </div>
+  </dialog>
+
+  <footer class="footer">
+    <p class="legal-links">
+      <a href="https://gradesim.uplb.tools/privacy/" target="_blank" rel="noopener">Privacy</a>
+      <span aria-hidden="true">|</span>
+      <a href="https://gradesim.uplb.tools/terms/" target="_blank" rel="noopener">Terms</a>
+    </p>
+  </footer>
+
+  <script src="curriculum.js"></script>
+  <script src="requirements.js"></script>
+  <script src="catalog.js"></script>
+  <script src="scheduler.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,2141 @@
+// extension/src/popup.js
+
+/**
+ * Elbi GradeSim popup.
+ * Processes grades data locally. No data is collected, transmitted, or shared.
+ * UI pieces come from components.js (h, icon, courseRow, notice, stat, badge...).
+ */
+
+const $ = id => document.getElementById(id);
+
+// Store current track selection
+let currentTrack = 'sp';
+
+// Store excluded courses - Set of course IDs
+let excludedCourses = new Set();
+
+// Store current view mode
+let currentView = 'semester';
+const openGroups = new Map();
+
+// Store course substitutions - requiredCode -> takenCode
+let substitutions = {};
+
+// Courses marked passed or failed in the planner, so both count the same.
+let customCourseStatus = {};
+
+// Removal exam results for 4.00 grades, removalKey(termId, code) -> pass | fail.
+let removals = {};
+
+const NON_NUMERIC_GRADES = ['S', 'U', 'INC', 'DRP', 'W', 'P', 'DFG'];
+// PE, HK and NSTP aren't in the GWA. A word boundary keeps PEd (Physical
+// Education majors) and similar codes in.
+const NON_GWA_PREFIX = /^(NSTP|HK|PE)\b/i;
+const courseIdOf = course => String(course.id || `${course.courseCode}-${course.termId}`);
+const semKeyOf = course => course.term || `${course.academicYear} - ${course.semester}`;
+
+// Replace a container's children with one notice (or clear it).
+function showNotice(el, opts) {
+  el.replaceChildren(opts ? notice(opts) : '');
+}
+
+document.addEventListener('DOMContentLoaded', async () => {
+  hydrateIcons();
+  const { theme } = await chrome.storage.local.get(['theme']);
+  themeToggle($('themeToggle'), theme, next => chrome.storage.local.set({ theme: next }));
+
+  // Check if opened in a tab
+  const isTabMode = window.innerWidth > 600 || matchMedia('(pointer: coarse)').matches;
+  if (isTabMode) {
+    document.body.classList.add('tab-mode');
+  }
+
+  $('openTabBtn').addEventListener('click', () => {
+    chrome.tabs.create({ url: `${WEB_APP}/?from=extension` });
+  });
+
+  const help = modal($('helpDialog'));
+  $('helpBtn').addEventListener('click', () => help.open());
+
+  // Terms: one quiet line on first run, the full text one tap away.
+  const terms = modal($('termsDialog'));
+  const { termsAccepted, lastError } = await chrome.storage.local.get(['termsAccepted', 'lastError']);
+  if (!termsAccepted) {
+    $('termsNotice').replaceChildren(notice({
+      icon: 'info', class: 'terms-notice',
+      body: 'Unofficial tool. Your grades stay on this device.',
+      action: [
+        button({ variant: 'text', text: 'Terms', 'aria-haspopup': 'dialog', onclick: () => terms.open() }),
+        button({
+          text: 'Got it', small: true,
+          onclick: async () => {
+            await chrome.storage.local.set({ termsAccepted: true });
+            $('termsNotice').replaceChildren();
+          },
+        }),
+      ],
+    }));
+  }
+  showSyncError(lastError);
+  const { newGrades } = await chrome.storage.local.get('newGrades');
+  if (newGrades) {
+    if (!lastError) showNotice($('syncNotice'), { tone: 'ok', icon: 'check', body: `AMIS has ${newGrades === 1 ? '1 new grade' : `${newGrades} new grades`} since you last opened GradeSim.` });
+    chrome.storage.local.remove('newGrades');
+  }
+
+  const { updateReady } = await chrome.storage.local.get('updateReady');
+  if (updateReady) {
+    showNotice($('updateNotice'), {
+      icon: 'info', body: `GradeSim ${updateReady} is ready.`,
+      action: button({ text: 'Update', small: true, onclick: () => chrome.runtime.reload() }),
+    });
+  } else Promise.resolve().then(() => chrome.runtime.requestUpdateCheck?.()).catch(() => {});
+
+  // Load excluded courses from storage
+  const savedExclusions = await chrome.storage.local.get(['excludedCourses']);
+  if (savedExclusions.excludedCourses) {
+    excludedCourses = new Set(savedExclusions.excludedCourses);
+  }
+
+  // Load substitutions from storage
+  const savedSubstitutions = await chrome.storage.local.get(['substitutions', 'customCourseStatus']);
+  if (savedSubstitutions.substitutions) {
+    substitutions = savedSubstitutions.substitutions;
+  }
+  customCourseStatus = savedSubstitutions.customCourseStatus || {};
+
+  $('openPlannerBtn').addEventListener('click', () => openPlanner());
+  showEnlisted();
+
+  // In the small popup, a tab switch brings the tab's answer to the top so
+  // the What if result shows without scrolling.
+  const tablist = document.querySelector('.tabs');
+  let firstTab = true;
+  tabBar(tablist, () => {
+    if (!firstTab && !document.body.classList.contains('tab-mode')) tablist.scrollIntoView({ block: 'start' });
+    firstTab = false;
+  });
+
+  // Program: the first run (or a stored code GradeSim no longer has) asks
+  // before showing anything that depends on it.
+  const programSelect = $('programSelect');
+  const savedProgram = await chrome.storage.local.get(['selectedProgram', 'selectedTracks', 'selectedSpecializations']);
+  window.selectedTracks = savedProgram.selectedTracks || {};
+  window.selectedSpecializations = savedProgram.selectedSpecializations || {};
+  const known = UPLB_PROGRAMS[savedProgram.selectedProgram] ? savedProgram.selectedProgram : null;
+  fillProgramSelect(programSelect, known);
+  if (known) selectProgram(known);
+  else {
+    document.body.classList.add('needs-program');
+    $('programLabel').textContent = 'Pick your program to start';
+  }
+
+  programSelect.addEventListener('change', (e) => {
+    const programCode = e.target.value;
+    selectProgram(programCode);
+    chrome.storage.local.set({ selectedProgram: programCode });
+    document.body.classList.remove('needs-program');
+    $('programLabel').textContent = 'Your program';
+    programSelect.querySelector('option[value=""]')?.remove();
+    if (window.gradesData) {
+      displayRemaining();
+      const unitsRow = $('gwaStats').querySelector('.stat-row');
+      if (unitsRow) unitsRow.replaceWith(unitsPassedStat(window.gradesData.passedUnits));
+    }
+  });
+
+  // View toggle handling (semester or year)
+  $('pickExclusions').addEventListener('click', e => {
+    const on = $('gradesTab').classList.toggle('picking');
+    e.currentTarget.setAttribute('aria-pressed', on);
+    e.currentTarget.textContent = on ? 'Done' : 'Leave courses out of the GWA';
+  });
+
+  document.querySelectorAll('.view-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.view-btn').forEach(b => {
+        b.classList.toggle('active', b === btn);
+        b.setAttribute('aria-pressed', String(b === btn));
+      });
+      currentView = btn.dataset.view;
+      if (window.gradesData && window.gradesData.courses) {
+        const { gradesBySemester, holds } = calculateGWA(window.gradesData.courses, excludedCourses);
+        displayGradesList(gradesBySemester, window.gradesData.courses, holds);
+      }
+    });
+  });
+
+  loadGradesData();
+  initializeSimpleCard();
+  $('refreshBtn').addEventListener('click', refreshGrades);
+  wireBackup();
+  wireClearData();
+
+  document.querySelectorAll('input[name="targetHonor"]').forEach(r => r.addEventListener('change', renderWhatIf));
+  $('customGWA').addEventListener('focus', () => {
+    document.querySelector('input[value="custom"]').checked = true;
+  });
+  $('customGWA').addEventListener('input', renderWhatIf);
+
+  $('addSubBtn').addEventListener('click', async () => {
+    const reqSelect = $('subRequired');
+    const takenSelect = $('subTaken');
+    const reqCode = reqSelect.value;
+    const takenCode = takenSelect.value;
+
+    if (!reqCode || !takenCode) {
+      showNotice($('subNotice'), { tone: 'warn', icon: 'alert', body: 'Pick both a required course and the course that covers it.' });
+      return;
+    }
+    showNotice($('subNotice'), null);
+
+    substitutions[reqCode] = takenCode;
+    await chrome.storage.local.set({ substitutions });
+
+    reqSelect.value = '';
+    takenSelect.value = '';
+
+    if (window.gradesData && window.gradesData.courses) {
+      displayGradesData(window.gradesData.courses);
+    }
+  });
+
+  initializeWrapped();
+});
+
+// Programs grouped by college. Programs without a checklist yet show as
+// disabled options marked coming soon.
+function fillProgramSelect(select, current) {
+  const byName = (a, b) => a.name.localeCompare(b.name);
+  select.replaceChildren(...flat([
+    !current && h('option', { value: '', disabled: true, selected: true }, 'Choose your program'),
+    Object.values(COLLEGES).filter(c => c.programs.length).map(c => h('optgroup', { label: c.name },
+      [...c.programs].sort(byName).map(p => h('option', { value: p.code, disabled: !p.available, selected: p.code === current },
+        p.available ? p.name : `${p.name}, coming soon`)))),
+  ]));
+}
+
+// The planner lives in the web app, which gets the grades from this extension.
+const WEB_APP = 'https://gradesim.uplb.tools';
+function openPlanner(failedCode) {
+  const q = failedCode ? `&whatif=${encodeURIComponent(failedCode)}` : '';
+  chrome.tabs.create({ url: `${WEB_APP}/?from=extension${q}#planner` });
+}
+
+// Room TBA's planner opens the classes AMIS says the student is enlisted in, latest sem first.
+async function showEnlisted() {
+  const { enlisted } = await chrome.storage.local.get('enlisted');
+  const term = Math.max(...Object.keys(enlisted || {}).map(Number));
+  const abs = amisTermToAbs(term);
+  if (abs == null) return;
+  const s = enlisted[term];
+  const courses = new Set(s.map(r => r[0])).size;
+  $('enlistedHint').textContent = `AMIS lists ${plural(courses, 'course')} for your ${['1st sem', '2nd sem', 'midyear'][abs % 3]}. Room TBA shows each room on the map and saves the schedule to your calendar.`;
+  $('openClassesBtn').addEventListener('click', async () => {
+    const { selectedProgram } = await chrome.storage.local.get('selectedProgram');
+    const plan = btoa(JSON.stringify({ v: 1, t: term, s })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    chrome.tabs.create({ url: `https://room-tba.uplb.tools/planner?plan=${plan}${selectedProgram ? `&program=${selectedProgram}` : ''}` });
+  });
+  $('enlistedBox').hidden = false;
+}
+
+// Set the curriculum and redraw the track and specialization pickers for it.
+function selectProgram(code) {
+  if (!setCurrentProgram(code)) return;
+  updateTrackOptionsUI();
+  updateSpecializationUI();
+}
+
+function detectedSpecialization(rows) {
+  const program = getCurrentCurriculum();
+  return detectSpecialization(program, rows || (window.gradesData ? amisCourses(window.gradesData) : []));
+}
+
+// The specialization picked for the current program, or auto-detected from grades.
+function currentSpecialization(rows) {
+  const program = getCurrentCurriculum();
+  if (!program.specializations) return null;
+  const saved = window.selectedSpecializations || {};
+  if (Object.prototype.hasOwnProperty.call(saved, program.code)) {
+    const key = saved[program.code];
+    return key && program.specializations[key] ? key : null;
+  }
+  return detectedSpecialization(rows);
+}
+
+function isAutoSpecialization(rows) {
+  const program = getCurrentCurriculum();
+  const saved = window.selectedSpecializations || {};
+  return !Object.prototype.hasOwnProperty.call(saved, program.code) && !!detectedSpecialization(rows);
+}
+
+function setSpecialization(value) {
+  const program = getCurrentCurriculum();
+  const next = { ...(window.selectedSpecializations || {}) };
+  if (value) next[program.code] = value;
+  else if (detectedSpecialization()) next[program.code] = '';
+  else delete next[program.code];
+  window.selectedSpecializations = next;
+  chrome.storage.local.set({ selectedSpecializations: window.selectedSpecializations });
+  const chosen = currentSpecialization();
+  $('majorTopSelect').value = chosen || '';
+  $('specSelect').value = chosen || '';
+  if (window.gradesData) displayRemaining();
+  else renderSpecializationCourses();
+}
+
+// Specialization picker for programs whose catalog lists fields or tracks.
+function updateSpecializationUI() {
+  const program = getCurrentCurriculum();
+  const specs = program.specializations;
+  const label = specializationLabel(program);
+  const word = label.toLowerCase();
+  $('majorTopRow').hidden = !specs;
+  $('specSelector').hidden = !specs;
+  $('whatifMoreLabel').textContent = specs ? `Track, ${word} and substitutions` : 'Track and substitutions';
+  if (!specs) return;
+  $('majorTopLabel').textContent = label;
+  $('specHeading').textContent = `Your ${word}`;
+  $('specLabel').textContent = label;
+  const chosen = currentSpecialization();
+  const fillSelect = (el) => {
+    el.replaceChildren(option('', 'Not chosen yet'),
+      ...Object.entries(specs).map(([key, spec]) => option(key, spec.name)));
+    el.value = chosen || '';
+    el.onchange = () => setSpecialization(el.value);
+  };
+  fillSelect($('majorTopSelect'));
+  fillSelect($('specSelect'));
+  renderSpecializationCourses();
+}
+
+// The chosen specialization's courses by pool, with the ones already passed.
+function renderSpecializationCourses(passed = new Set()) {
+  const program = getCurrentCurriculum();
+  const chosen = currentSpecialization();
+  const spec = program.specializations && program.specializations[chosen];
+  const auto = isAutoSpecialization();
+  if (!spec) {
+    $('specCourses').replaceChildren(...flat([
+      program.specializationWhen && h('p', { class: 'hint' }, program.specializationWhen),
+      program.specializations &&
+        h('p', { class: 'hint' }, 'Pick yours to see its courses. They fill the matching slots in your checklist.')
+    ]));
+    return;
+  }
+  const word = specializationLabel(program).toLowerCase();
+  // Courses a specialization adds outright (BS MST) show as one take-all list.
+  const base = new Set(program.majorCourses.map(c => c.code));
+  const rows = new Map([...(spec.courses || []), ...(spec.majorCourses || []).filter(c => !base.has(c.code))].map(c => [c.code, c]));
+  const pools = [...(spec.pools || []),
+    ...(rows.size ? [{ name: `Courses for this ${word}`, slots: [...rows.keys()], courses: [...rows.keys()] }] : [])];
+  $('specCourses').replaceChildren(...flat([
+    auto && h('p', { class: 'hint' }, 'Detected from your grades.'),
+    program.specializationWhen && h('p', { class: 'hint' }, program.specializationWhen),
+    pools.map(pool => [
+      h('h4', {}, pool.name),
+      h('p', { class: 'hint' }, pool.courses.length > pool.slots.length
+        ? `Take ${pool.slots.length} of these ${pool.courses.length}.`
+        : `Take all ${pool.courses.length}.`),
+      pool.courses.map(code => {
+        const entry = UPLB_CATALOG[code] || rows.get(code);
+        return courseRow({
+          code,
+          title: entry && entry.title.replace(/\.$/, ''),
+          units: entry ? entry.units : null,
+          aside: passed.has(code) && badge('Passed', { tone: 'ok', icon: 'check' }),
+        });
+      }),
+    ]),
+    spec.note && h('p', { class: 'hint' }, spec.note),
+    h('p', { class: 'hint' }, `From the ${spec.source}.`),
+  ]));
+}
+
+// Track radios for the current program.
+function updateTrackOptionsUI() {
+  const program = getCurrentCurriculum();
+  const trackSelector = $('trackSelector');
+  trackSelector.hidden = !program.tracks;
+  if (!program.tracks) return;
+
+  $('trackOptions').replaceChildren(...Object.entries(program.tracks).map(([trackKey, trackInfo]) => {
+    const details = [trackInfo.code, `${trackInfo.freeElectiveUnits} free elective units`];
+    if (trackInfo.majorElectiveUnits) details.push(`${trackInfo.majorElectiveUnits} major elective units`);
+    return h('label', { class: 'choice' },
+      h('input', {
+        type: 'radio', name: 'track', value: trackKey,
+        checked: trackKey === (program.defaultTrack || 'sp'),
+        onchange: (e) => {
+          currentTrack = e.target.value;
+          // Remember the pick per program; the planner reads it too.
+          window.selectedTracks = { ...(window.selectedTracks || {}), [program.code]: e.target.value };
+          chrome.storage.local.set({ selectedTracks: window.selectedTracks });
+          if (window.gradesData) displayRemaining();
+        },
+      }),
+      h('span', { class: 'choice-label' }, h('strong', {}, trackInfo.name), h('small', {}, details.join(', '))));
+  }));
+}
+
+// Parse the AMIS data structure into a flat array of courses
+function parseAMISData(data) {
+  const courses = [];
+
+  if (!data || !data.student_grades) {
+    return courses;
+  }
+
+  for (const [termId, termData] of Object.entries(data.student_grades)) {
+    if (!termData || !termData.values) continue;
+
+    const abs = amisTermToAbs(termId);
+    const ay = abs == null ? '' : `${Math.floor(abs / 3)}-${Math.floor(abs / 3) + 1}`;
+    const termInfo = termData.term || (ay ? `${['1st sem', '2nd sem', 'Midyear'][abs % 3]} AY ${ay}` : `Term ${termId}`);
+
+    for (const courseData of termData.values) {
+      courses.push({
+        id: courseData.id,
+        courseCode: courseData.course?.course_code || 'Unknown',
+        courseTitle: courseData.course?.title || 'Unknown',
+        units: parseInt(courseData.unit_taken) || 0,
+        grade: courseData.grade,
+        removalFrom: courseData.removalFrom,
+        section: courseData.section,
+        termId: termId,
+        term: termInfo,
+        semester: courseData.grade_term?.term || '',
+        academicYear: courseData.grade_term?.ay || ay,
+        status: courseData.status
+      });
+    }
+  }
+
+  return courses;
+}
+
+// The stored AMIS data and when it was fetched, for requirements and Refresh.
+let rawGrades = null;
+let fetchedAt = null;
+
+async function loadGradesData() {
+  const loadingEl = $('loading');
+  const noDataEl = $('noData');
+  const mainContentEl = $('mainContent');
+
+  loadingEl.classList.remove('hidden');
+  noDataEl.classList.add('hidden');
+  mainContentEl.classList.add('hidden');
+
+  try {
+    let result = await chrome.storage.local.get(['gradesData', 'fetchedAt', 'removals']);
+
+    // If no data, wait a moment and try again (data might still be loading)
+    if (!result.gradesData) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      result = await chrome.storage.local.get(['gradesData', 'fetchedAt']);
+    }
+
+    removals = result.removals || {};
+    rawGrades = applyRemovals(result.gradesData, removals);
+    const courses = parseAMISData(rawGrades);
+    fetchedAt = result.fetchedAt;
+
+    if (courses && courses.length > 0) {
+      displayGradesData(courses);
+      loadingEl.classList.add('hidden');
+      mainContentEl.classList.remove('hidden');
+    } else {
+      loadingEl.classList.add('hidden');
+      noDataEl.classList.remove('hidden');
+    }
+  } catch (error) {
+    loadingEl.classList.add('hidden');
+    noDataEl.classList.remove('hidden');
+  }
+  $('exportBtn').classList.toggle('hidden', !noDataEl.classList.contains('hidden'));
+  if (syncError) showSyncError(syncError);
+}
+
+function unitsPassedStat(passedUnits) {
+  const program = $('programSelect').value ? getCurrentCurriculum() : null;
+  const programUnits = Number(program?.totalUnitsRequired) || 0;
+  const row = stat('Units passed', programUnits ? `${passedUnits}/${programUnits}` : passedUnits, { variant: 'row' });
+  if (programUnits) {
+    row.classList.add('stat-units');
+    row.append(h('progress', {
+      class: 'units-progress',
+      max: programUnits,
+      value: Math.min(passedUnits, programUnits),
+      'aria-label': `Units passed toward ${program.name}`
+    }, `${passedUnits} of ${programUnits}`));
+  }
+  return row;
+}
+
+function displayGradesData(courses) {
+  const { gwa, totalUnits, passedUnits, totalCourses, gradesBySemester, completedCourses, excludedUnits, excludedCount, holds } = calculateGWA(courses, excludedCourses);
+
+  // The main GWA keeps four decimals; every other figure uses two.
+  $('currentGWA').textContent = gwa.toFixed(4);
+  const latestSem = Object.entries(gradesBySemester)
+    .map(([label, list]) => ({ label, gwa: calculateGroupGWA(list).gwa, abs: Math.max(...list.map(c => amisTermToAbs(c.termId) ?? -1)) }))
+    .sort((a, b) => b.abs - a.abs)
+    .find(sem => sem.gwa > 0);
+  $('latestSemGwa').replaceChildren(latestSem && stat('Latest sem GWA', latestSem.gwa.toFixed(4), { note: latestSem.label }));
+  $('gwaStats').replaceChildren(...flat([
+    unitsPassedStat(passedUnits),
+    excludedCount > 0 && stat('Left out', `${plural(excludedCount, 'course')}, ${unitsText(excludedUnits)}`, { variant: 'row' }),
+    syncStatus(fetchedAt, refreshGrades)]));
+
+  // Store calculated data for What If
+  window.gradesData = {
+    gwa,
+    totalUnits,
+    passedUnits,
+    totalCourses,
+    completedCourses,
+    courses
+  };
+
+  displayHonorStatus(gwa, totalUnits);
+  displayGradesList(gradesBySemester, courses, holds);
+  updateSimpleCardUI(gradesBySemester, holds);
+  displayRemaining();
+  displayWrapped(courses);
+}
+
+// A special problem (190) or thesis (200) is enlisted in parts. The early units get an S,
+// and the final grade then counts for all of them. Returns that grade for the S row, or null.
+function carriedGrade(course, courses) {
+  const code = normalizeCourseCode(course.courseCode);
+  if (String(course.grade || '').toUpperCase().trim() !== 'S' || !/ (190|200[A-Z]?)$/.test(code)) return null;
+  const final = courses.map(c => normalizeCourseCode(c.courseCode) === code ? parseFloat(c.grade) : NaN).findLast(g => g >= 1 && g <= 3);
+  return final ?? null;
+}
+
+function calculateGWA(courses, excludedIds = new Set()) {
+  let totalWeightedGrade = 0;
+  let totalUnits = 0;
+  let passedUnits = 0;
+  let totalCourses = 0;
+  let excludedUnits = 0;
+  let excludedCount = 0;
+  const gradesBySemester = {};
+  // Terms with a failing or INC grade in HK or NSTP. Those courses stay out of
+  // the GWA, but the scholar lists still need them passed.
+  const holds = new Set();
+  const completedCourses = [];
+
+  courses.forEach(course => {
+    const courseCode = course.courseCode || '';
+    const courseId = courseIdOf(course);
+    const gradeStr = (course.grade || '').toString().toUpperCase().trim();
+
+    const semKey = semKeyOf(course);
+
+    // NSTP, HK and PE aren't in the GWA.
+    if (NON_GWA_PREFIX.test(courseCode.trim())) {
+      if (gradeStr === 'INC' || parseFloat(gradeStr) > 3) holds.add(semKey);
+      return;
+    }
+
+    // A 1-unit thesis sem extends the work and adds no credit.
+    const units = course.units === 1 && / 200[A-Z]?$/.test(normalizeCourseCode(courseCode)) ? 0 : course.units || 0;
+    const isNonNumericGrade = NON_NUMERIC_GRADES.includes(gradeStr);
+
+    // Group by semester (for display - includes all courses)
+    if (!gradesBySemester[semKey]) {
+      gradesBySemester[semKey] = [];
+    }
+    gradesBySemester[semKey].push({ ...course, isNonNumeric: isNonNumericGrade });
+
+    const carried = carriedGrade(course, courses);
+
+    // For non-numeric grades, add to completed but don't calculate GWA
+    if (carried == null && isNonNumericGrade) {
+      // S (Satisfactory) counts as passed, U (Unsatisfactory) doesn't
+      if (gradeStr === 'S') {
+        completedCourses.push({
+          code: course.courseCode,
+          title: course.courseTitle,
+          units: units,
+          grade: 'S'
+        });
+      }
+      return;
+    }
+
+    // Skip courses without valid numeric grades
+    const grade = carried ?? parseFloat(course.grade);
+    if (isNaN(grade) || grade < 1.0 || grade > 5.0) {
+      return;
+    }
+
+    if (units === 0) return;
+
+    // Check if user-excluded (for shiftees)
+    if (excludedIds.has(courseId)) {
+      excludedUnits += units;
+      excludedCount++;
+      return;
+    }
+
+    totalWeightedGrade += grade * units;
+    totalUnits += units;
+    totalCourses++;
+
+    // 4.00 and 5.00 count in the GWA but don't complete the course.
+    if (grade <= 3.0) {
+      passedUnits += units;
+      completedCourses.push({
+        code: course.courseCode,
+        title: course.courseTitle,
+        units: units,
+        grade: grade
+      });
+    }
+  });
+
+  const gwa = totalUnits > 0 ? totalWeightedGrade / totalUnits : 0;
+
+  return { gwa, totalUnits, passedUnits, totalCourses, gradesBySemester, completedCourses, excludedUnits, excludedCount, holds };
+}
+
+const STANDING = {
+  warning: "Under UPLB's rules on scholastic standing, that gets a warning from your Dean.",
+  probation: 'That puts you on probation next sem, and your Dean may limit your load. Passing more than half your units next sem lifts it.',
+  dropped: "Under UPLB's rules that can drop you from your college. Talk to your College Secretary about readmission.",
+  barred: "Under UPLB's rules that can bar you from readmission. Talk to your College Secretary soon."
+};
+
+function displayHonorStatus(gwa, totalUnits) {
+  // Nothing graded yet, or not on any honor track: show nothing.
+  const kind = !totalUnits ? null : gwa <= 1.20 ? 'summa' : gwa <= 1.45 ? 'magna' : gwa <= 1.75 ? 'cum' : null;
+  const light = kind ? lightSems(window.gradesData?.courses || []) : [];
+  const standing = standingFor(window.gradesData?.courses || []);
+  $('honorStatus').replaceChildren(honorBadge(kind) || '',
+    ...(standing ? [h('p', { class: 'hint' }, `${standing.low} of ${standing.units} units in ${standing.label} got grades below 3.00. ${STANDING[standing.level]}`)] : []),
+    ...(light.length ? [h('p', { class: 'hint' }, `${light.map(s => `${s.label} had ${s.units} units`).join(', and ')}. Latin honors need at least 15 units each sem, or the checklist's load when it's lower, unless your college accepted a reason such as health.`)] : []));
+}
+
+// How a grade reads in a course row: text, tone class, and an icon if any.
+function gradeDisplay(course) {
+  const gradeStr = (course.grade || '').toString().toUpperCase().trim();
+  if (!gradeStr) return { text: 'No grade yet', cls: 'pending' };
+  if (course.isNonNumeric || NON_NUMERIC_GRADES.includes(gradeStr)) {
+    if (gradeStr === 'S') return { text: gradeStr, cls: 'satisfactory' };
+    if (gradeStr === 'U') return { text: gradeStr, cls: 'unsatisfactory', icon: 'x', failed: true };
+    return { text: gradeStr, cls: 'other-grade', icon: 'alert' };
+  }
+  const grade = parseFloat(course.grade);
+  if (isNaN(grade)) return { text: gradeStr, cls: 'other-grade', icon: 'alert' };
+  if (grade >= 5.00) return { text: grade.toFixed(2), cls: 'failed', icon: 'x', failed: true };
+  if (grade > 3.00) return { text: grade.toFixed(2), cls: 'other-grade', icon: 'alert' };
+  return { text: grade.toFixed(2), cls: grade <= 1.50 ? 'excellent' : grade <= 2.00 ? 'good' : 'passing' };
+}
+
+function displayGradesList(gradesBySemester, allCourses, holds = new Set()) {
+  const listEl = $('gradesList');
+
+  // Group courses based on current view mode
+  let groupedCourses;
+  if (currentView === 'year') {
+    groupedCourses = {};
+    Object.values(gradesBySemester).forEach(courses => {
+      courses.forEach(course => {
+        const yearKey = course.academicYear ? `AY ${course.academicYear}` : 'Unknown year';
+        (groupedCourses[yearKey] = groupedCourses[yearKey] || []).push(course);
+      });
+    });
+  } else {
+    groupedCourses = gradesBySemester;
+  }
+
+  // Sort groups (semesters or years) chronologically
+  const getTermWeight = (term) => {
+    const t = term.toLowerCase();
+    if (t.includes('first') || t.includes('1st')) return 1;
+    if (t.includes('second') || t.includes('2nd')) return 2;
+    if (t.includes('midyear') || t.includes('summer')) return 3;
+    return 0;
+  };
+
+  const newest = key => Math.max(...groupedCourses[key].map(c => amisTermToAbs(c.termId) ?? -1));
+  const sortedGroups = Object.keys(groupedCourses).sort((a, b) => {
+    if (newest(a) !== newest(b)) return newest(b) - newest(a);
+    const splitA = a.split(',');
+    const splitB = b.split(',');
+    if (splitA[0] !== splitB[0]) {
+      return splitB[0].localeCompare(splitA[0]);
+    }
+    if (splitA.length > 1 && splitB.length > 1) {
+      return getTermWeight(splitB[1]) - getTermWeight(splitA[1]);
+    }
+    return b.localeCompare(a);
+  });
+
+  listEl.replaceChildren(...sortedGroups.map((groupKey, i) => {
+    const courses = groupedCourses[groupKey];
+    const groupGWA = calculateGroupGWA(courses);
+    if (courses.some(c => holds.has(semKeyOf(c)))) groupGWA.hasFailOrInc = true;
+
+    // Scholar lists need no
+    // 5.00, 4.00 or INC in any course, HK and NSTP included.
+    let scholar = null;
+    if (groupGWA.gwa > 0 && !groupGWA.hasFailOrInc) {
+      if (groupGWA.gwa <= 1.45) scholar = 'university';
+      else if (groupGWA.gwa <= 1.75) scholar = 'college';
+      else if (groupGWA.gwa <= 2.0) scholar = 'honor';
+    }
+
+    return h('details', {
+      class: 'semester-group list-card',
+      open: openGroups.get(groupKey) ?? i === 0,
+      ontoggle: e => openGroups.set(groupKey, e.currentTarget.open),
+    },
+      h('summary', { class: 'semester-header' },
+        icon('chevron'),
+        h('h3', { class: 'group-title' }, groupKey),
+        h('span', { class: 'group-gwa-info' },
+          h('span', { class: 'group-gwa' }, groupGWA.gwa > 0 ? `GWA ${groupGWA.gwa.toFixed(4)}` : 'No GWA yet'),
+          honorBadge(scholar))),
+      courses.map(course => {
+        const courseId = courseIdOf(course);
+        const isExcluded = excludedCourses.has(courseId);
+        const g = gradeDisplay(course);
+        const counts = !course.isNonNumeric && !isNaN(parseFloat(course.grade));
+        const code = course.courseCode || course.code;
+        const carried = carriedGrade(course, allCourses);
+        return courseRow({
+          code,
+          title: course.courseTitle || course.title || '',
+          units: course.units,
+          class: (isExcluded ? 'excluded' : '') + (counts ? '' : ' non-numeric'),
+          dataset: { courseId },
+          // Only numeric grades have a GWA to leave out of.
+          below: [counts && button({
+            variant: 'text', class: 'exclude-toggle',
+            text: isExcluded ? 'Left out' : 'Leave out',
+            'aria-label': `${isExcluded ? 'Count' : 'Leave'} ${code} ${isExcluded ? 'in' : 'out of'} the GWA`,
+            onclick: () => toggleCourseExclusion(courseId, allCourses),
+          }), carried != null && h('span', { class: 'hint' }, `Counts as ${carried.toFixed(2)}, your final ${code} grade`), removalPicker(course)],
+          aside: h('span', { class: `grade-value ${g.cls}`, 'aria-label': `Grade ${g.text}${g.failed ? ', failed' : ''}` },
+            g.icon && icon(g.icon), g.text),
+        });
+      }));
+  }));
+}
+
+// Calculate GWA for a specific group of courses (semester or year)
+function calculateGroupGWA(courses) {
+  let totalWeightedGrade = 0;
+  let totalUnits = 0;
+  let hasFailOrInc = false;
+
+  courses.forEach(course => {
+    if (excludedCourses.has(courseIdOf(course))) return;
+
+    if ((course.grade || '').toString().toUpperCase().trim() === 'INC') hasFailOrInc = true;
+    const grade = parseFloat(course.grade);
+    if (isNaN(grade) || grade < 1.0 || grade > 5.0) return;
+    if (grade > 3.0) hasFailOrInc = true;
+
+    const units = course.units || 0;
+    if (units === 0) return;
+
+    totalWeightedGrade += grade * units;
+    totalUnits += units;
+  });
+
+  const gwa = totalUnits > 0 ? totalWeightedGrade / totalUnits : 0;
+  return { gwa, totalUnits, hasFailOrInc };
+}
+
+function option(value, text) {
+  return h('option', { value }, text);
+}
+
+// What if tab: the track, the substitution pickers, the count of what is
+// left, then the answer. Counts come from requirements.js, the same code the
+// planner uses, so both show the same units left.
+function displayRemaining() {
+  const allCourses = window.gradesData?.courses || [];
+  const completedCourses = window.gradesData?.completedCourses || [];
+  const trackInfoEl = $('trackInfo');
+  const curriculum = getCurrentCurriculum();
+
+  $('honorsGwa').replaceChildren();
+  window.honorsData = window.gradesData;
+  if (window.gradesData) displayHonorStatus(window.gradesData.gwa, window.gradesData.totalUnits);
+  const quality = getProgramDataQuality(curriculum.code);
+  showNotice($('whatifQuality'), !quality.confident && {
+    tone: 'warn', icon: 'alert', title: 'Treat these numbers as a rough guide', body: quality.reasons.join(' '),
+  });
+
+  if (!curriculum.available) {
+    window.requirementsLeft = null;
+    trackInfoEl.replaceChildren();
+    renderWhatIf();
+    return;
+  }
+
+  // Detect track from any enrollment in the SP or thesis course
+  const detectedTrack = detectTrack(allCourses);
+
+  if (curriculum.tracks) {
+    if (detectedTrack) {
+      currentTrack = detectedTrack;
+      const trackInfo = curriculum.tracks[detectedTrack];
+      const trackName = trackInfo ? `${trackInfo.name} (${trackInfo.code})` : detectedTrack;
+      showNotice(trackInfoEl, { tone: 'ok', icon: 'check', body: `AMIS shows the ${trackName}.` });
+    } else {
+      currentTrack = resolveTrack(curriculum, window.selectedTracks?.[curriculum.code]);
+      showNotice(trackInfoEl, { tone: 'warn', icon: 'alert', body: "Your track isn't on AMIS yet, so pick one below." });
+    }
+
+    const trackRadio = document.querySelector(`input[name="track"][value="${CSS.escape(currentTrack)}"]`);
+    if (trackRadio) {
+      trackRadio.checked = true;
+    }
+  } else {
+    trackInfoEl.replaceChildren();
+  }
+
+  const allRows = amisCourses(rawGrades);
+  const passedRows = allRows.filter(r => r.result === 'passed');
+  const chosenSpec = currentSpecialization(allRows);
+  if (curriculum.specializations) {
+    $('majorTopSelect').value = chosenSpec || '';
+    $('specSelect').value = chosenSpec || '';
+  }
+  const courses = plannerCourseList(curriculum, currentTrack, UPLB_CATALOG, chosenSpec);
+  renderSpecializationCourses(new Set(passedRows.map(r => r.code)));
+  const left = remainingRequirements(courses, passedRows, { substitutions, overrides: customCourseStatus });
+  window.requirementsLeft = left;
+  displayHonorsGwa(surplusElectives(courses, passedRows, substitutions), allCourses);
+
+  // Substitution pickers, sorted by code
+  const requiredCodesSet = new Set((curriculum.requiredCodes || []).map(c => c.toUpperCase().trim()));
+  const sortedRequired = [...activeProgramCourses(curriculum, chosenSpec)].sort((a, b) => a.code.localeCompare(b.code));
+  $('subRequired').replaceChildren(option('', 'Choose a required course'),
+    ...sortedRequired.map(course => option(course.code.toUpperCase().trim(), `${course.code}, ${unitsText(course.units)}`)));
+
+  const sortedCompleted = [...completedCourses].sort((a, b) => a.code.localeCompare(b.code));
+  $('subTaken').replaceChildren(option('', 'Choose a completed course'),
+    ...sortedCompleted.filter(c => {
+      const code = c.code.toUpperCase().trim();
+      const isAlreadyUsed = Object.values(substitutions).some(taken => taken.toUpperCase().trim() === code);
+      // Not a required code, not a GE, and not already standing in for another course
+      return !requiredCodesSet.has(code) && !isGECourse(c.code, c.title) && !isAlreadyUsed;
+    }).map(c => option(c.code.toUpperCase().trim(), `${c.code}, ${unitsText(c.units)}, grade ${c.grade}`)));
+
+  // Active substitutions
+  const subEntries = Object.entries(substitutions);
+  $('substitutionsList').replaceChildren(...(subEntries.length === 0
+    ? [emptyState('No substitutions yet.')]
+    : subEntries.map(([reqCode, takenCode]) => h('div', { class: 'substitution-item' },
+      h('span', { class: 'sub-map' }, h('strong', {}, reqCode), ' ', h('span', { class: 'sub-via' }, 'covered by'), ' ', h('strong', {}, takenCode)),
+      button({
+        variant: 'icon', icon: 'x', class: 'btn-remove', title: 'Remove substitution',
+        'aria-label': `Remove substitution for ${reqCode}`,
+        onclick: async () => {
+          delete substitutions[reqCode];
+          await chrome.storage.local.set({ substitutions });
+          displayGradesData(window.gradesData.courses);
+        },
+      })))));
+
+  window.currentTrack = currentTrack;
+  renderWhatIf();
+}
+
+// Extra electives stay in the GWA but not in the one for Latin honors, so the
+// honor badge follows the honors GWA and the card says what it left out.
+function displayHonorsGwa(surplus, allCourses) {
+  if (!surplus.length) return;
+  const skip = new Set(surplus.map(r => removalKey(r.termId, r.code)));
+  const { gwa, totalUnits } = calculateGWA(allCourses.filter(c => !skip.has(removalKey(c.termId, c.courseCode))), excludedCourses);
+  window.honorsData = { gwa, totalUnits };
+  displayHonorStatus(gwa, totalUnits);
+  $('honorsGwa').replaceChildren(
+    stat('GWA for Latin honors', gwa.toFixed(4), { variant: 'row' }),
+    h('details', { class: 'stat-note left-out' },
+      h('summary', {}, `Your ${surplus.length} extra ${surplus.length === 1 ? "elective doesn't" : "electives don't"} count for honors`),
+      `Latin honors count only the courses your program requires, so ${surplus.map(r => r.code).join(', ')} ${surplus.length === 1 ? 'is' : 'are'} left out.`));
+}
+
+// A 4.00 gets one removal exam. Picking its result recomputes everything as
+// if AMIS already showed 3.00 (pass) or 5.00 (fail).
+function removalPicker(course) {
+  if (parseFloat(course.removalFrom || course.grade) !== 4) return null;
+  const key = removalKey(course.termId, course.courseCode);
+  const select = h('select', {
+    class: 'removal-select',
+    dataset: { removal: key },
+    'aria-label': `Removal exam result for ${course.courseCode}`,
+    onchange: async () => {
+      if (select.value) removals[key] = select.value;
+      else delete removals[key];
+      await chrome.storage.local.set({ removals });
+      await loadGradesData();
+      // The list was rebuilt; keep keyboard focus on the same picker.
+      const again = document.querySelector(`.removal-select[data-removal="${CSS.escape(key)}"]`);
+      if (again) again.focus();
+    },
+  }, option('', 'Not removed yet, 5.00 after a year'), option('pass', 'Passed removal, 3.00'), option('fail', 'Failed removal, 5.00'));
+  select.value = removals[key] || '';
+  return select;
+}
+
+// Toggle course exclusion (for shiftees)
+async function toggleCourseExclusion(courseId, allCourses) {
+  const id = String(courseId);
+
+  if (excludedCourses.has(id)) {
+    excludedCourses.delete(id);
+  } else {
+    excludedCourses.add(id);
+  }
+
+  await chrome.storage.local.set({ excludedCourses: Array.from(excludedCourses) });
+
+  displayGradesData(allCourses);
+  // The list was rebuilt; keep keyboard focus on the same course.
+  const row = document.querySelector(`.course-row[data-course-id="${CSS.escape(id)}"] .exclude-toggle`);
+  if (row) row.focus();
+}
+
+const HONOR_NAMES = Object.fromEntries(LATIN_HONORS.map(([name, cut]) => [cut.toFixed(2), name]));
+
+// The newest failed course not passed since, for the planner link.
+function latestOpenFailure() {
+  const rows = amisCourses(rawGrades);
+  const passed = new Set(rows.filter(r => r.result === 'passed').map(r => r.code));
+  const failed = rows.filter(r => r.result === 'failed' && !passed.has(r.code));
+  return failed.length ? failed[failed.length - 1].code : null;
+}
+
+// One line under the GWA: the best honor in reach and the average it needs.
+function honorsNeed(data, left) {
+  if (!(data?.gwa > 0) || !left || left.gwaUnits <= 0) return [];
+  const best = gwaOutlook(data.gwa, data.totalUnits, left.gwaUnits, 1.75).bestHonor;
+  const o = best && gwaOutlook(data.gwa, data.totalUnits, left.gwaUnits, best[1]);
+  const text = !best ? 'No Latin honor is in reach now.'
+    : o.status === 'any-pass' ? `${best[0]} holds if you pass everything left.`
+    : `${best[0]} needs an average of ${o.required.toFixed(2)} or better from here.`;
+  return [text + ' ', button({ variant: 'text', text: 'Set a target', onclick: () => document.querySelector('.tab[data-tab="whatif"]').click() })];
+}
+
+// The answer leads: the average needed for the picked target, or the best
+// GWA still possible when the target is out of reach.
+function renderWhatIf() {
+  const el = $('whatifResults');
+  const data = window.gradesData;
+  const left = window.requirementsLeft;
+  const g = window.honorsData || data;
+  const forHonors = g !== data ? ' for Latin honors' : '';
+  $('whatifNow').textContent = g?.gwa > 0 ? `Your GWA${forHonors} is ${g.gwa.toFixed(4)} now.` : '';
+  $('honorsNeed').replaceChildren(...honorsNeed(g, left));
+  if (!data) { el.replaceChildren(); return; }
+  if (!left) {
+    showNotice(el, { tone: 'warn', icon: 'alert', body: `GradeSim doesn't have the ${getCurrentCurriculum().name} checklist yet, so it can't count your remaining units. Your GWA on the Grades tab still works.` });
+    return;
+  }
+
+  let radio = document.querySelector('input[name="targetHonor"]:checked');
+  if (!radio) {
+    // Start on the best honor still in reach, or cum laude.
+    const best = gwaOutlook(g.gwa, g.totalUnits, left.gwaUnits, 1.75).bestHonor;
+    radio = document.querySelector(`input[name="targetHonor"][value="${(best ? best[1] : 1.75).toFixed(2)}"]`);
+    radio.checked = true;
+  }
+  const target = parseFloat(radio.value === 'custom' ? $('customGWA').value : radio.value);
+  if (!(target >= 1 && target <= 5)) {
+    showNotice(el, { tone: 'info', icon: 'info', body: 'Enter a target GWA from 1.00 to 5.00.' });
+    return;
+  }
+
+  const o = gwaOutlook(g.gwa, g.totalUnits, left.gwaUnits, target);
+  const name = HONOR_NAMES[target.toFixed(2)] || `A GWA of ${target.toFixed(2)}`;
+  let hero;
+  let tone;
+  let ic;
+  let message;
+  let action = null;
+  if (o.status === 'out-of-reach') {
+    hero = stat('Best GWA still possible', o.ceiling.toFixed(2), { variant: 'hero', note: 'with 1.00 in every course left' });
+    [tone, ic] = ['bad', 'x'];
+    const best = o.bestHonor && gwaOutlook(g.gwa, g.totalUnits, left.gwaUnits, o.bestHonor[1]);
+    message = `${name} is out of reach. ` + (best
+      ? `${o.bestHonor[0]} is still possible ${best.status === 'any-pass' ? 'if you pass everything' : `with an average of ${best.required.toFixed(2)} or better`}.`
+      : 'No Latin honor is in reach now, but every grade better than your GWA still raises it.');
+    const failed = latestOpenFailure();
+    if (failed) action = button({ variant: 'text', text: 'See what this costs', icon: 'external', 'aria-label': `See what failing ${failed} costs in the planner`, onclick: () => openPlanner(failed) });
+  } else if (o.status === 'any-pass') {
+    hero = stat('Average you need', '3.00', { variant: 'hero', note: 'any passing grade' });
+    [tone, ic] = ['ok', 'check'];
+    message = g.gwa <= target ? `You're at ${name.toLowerCase()} now. Pass every course left and you keep it.` : `Pass every course left and you reach ${name.toLowerCase()}.`;
+  } else {
+    hero = stat('Average you need', o.required.toFixed(2), { variant: 'hero', note: `on your ${unitsText(left.gwaUnits)} left` });
+    const r = o.required;
+    [tone, ic] = r <= 1.75 ? ['warn', 'alert'] : ['ok', 'check'];
+    const how = r <= 1.25 ? 'excellent grades' : r <= 1.75 ? 'very good grades' : r <= 2.5 ? 'good grades' : 'grades a little better than passing';
+    message = `${name} is in reach with ${how}.`;
+  }
+
+  el.replaceChildren(hero, notice({ tone, icon: ic, body: message, action }), tryGradesFold(g, left));
+}
+
+const triedGrades = {};
+let tryOpen = false;
+function tryGradesFold(g, left) {
+  const rows = left.left.filter(c => !isNonGwaCourseCode(c.code) && Number(c.units) > 0);
+  if (!rows.length) return null;
+  const result = h('p', { class: 'tried' });
+  const show = () => {
+    let sum = g.gwa * g.totalUnits;
+    let units = g.totalUnits;
+    let n = 0;
+    rows.forEach(c => {
+      const v = parseFloat(triedGrades[c.code]);
+      if (!v) return;
+      sum += v * Number(c.units);
+      units += Number(c.units);
+      n++;
+    });
+    if (!n) { result.replaceChildren(h('span', { class: 'hint' }, 'Pick a grade for any course and see your GWA.')); return; }
+    const honor = LATIN_HONORS.find(([, cut]) => sum / units <= cut + 1e-9);
+    result.replaceChildren('Your GWA would be ', h('strong', {}, (sum / units).toFixed(4)), honor ? `, ${honor[0].toLowerCase()}.` : ', no Latin honor.', ' ',
+      h('span', { class: 'hint' }, `${n} of ${rows.length} courses have a grade.`));
+  };
+  show();
+  const grades = ['1.00', '1.25', '1.50', '1.75', '2.00', '2.25', '2.50', '2.75', '3.00', '5.00'];
+  return h('details', { class: 'try-grades', open: tryOpen, ontoggle: e => { tryOpen = e.currentTarget.open; } },
+    h('summary', {}, icon('chevron'), "Try grades on what's left"),
+    result,
+    h('ul', { class: 'try-list' }, rows.map(c => h('li', {},
+      h('label', { for: `try-${c.code}` }, h('strong', {}, c.code), ' ', h('span', { class: 'hint' }, unitsText(Number(c.units)))),
+      h('select', { id: `try-${c.code}`, onchange: e => { triedGrades[c.code] = e.currentTarget.value; show(); } },
+        option('', 'No grade'), grades.map(v => { const o = option(v, v); o.selected = triedGrades[c.code] === v; return o; }))))));
+}
+
+/* ---------- Wrapped ---------- */
+
+let wrappedCurrentPanel = 0;
+let wrappedPanels = [];
+let wrappedPhotoImage;
+
+function initializeWrapped() {
+  $('wrappedPrev').addEventListener('click', () => navigateWrapped(-1));
+  $('wrappedNext').addEventListener('click', () => navigateWrapped(1));
+  $('wrappedExport').addEventListener('click', exportWrappedToPNG);
+  $('wrappedName').addEventListener('input', redrawTin);
+  $('wrappedShow').addEventListener('change', e => (gwaShows[wrappedPanels[wrappedCurrentPanel].frame] = e.target.value));
+  $('wrappedCard').addEventListener('change', e => {
+    const frame = wrappedPanels[wrappedCurrentPanel]?.frame;
+    if (frame === 'sem' || frame === 'id') cardStyles[frame] = e.target.value;
+    updateWrappedDisplay();
+  });
+  ['wrappedShow', 'wrappedPhoto'].forEach(id => $(id).addEventListener('change', redrawTin));
+  $('wrappedPhotoFile').addEventListener('change', loadWrappedPhoto);
+  $('wrappedPhotoRemove').addEventListener('click', () => {
+    wrappedPhotoImage = undefined;
+    $('wrappedPhotoError').textContent = '';
+    redrawTin();
+  });
+  $('wrappedSem').addEventListener('change', () => {
+    wrappedPanels = generateWrappedPanels(generateWrappedData(wrappedCourses), wrappedCourses, Number($('wrappedSem').value)).filter(Boolean);
+    updateWrappedDisplay();
+  });
+  $('programSelect').addEventListener('change', redrawTin);
+}
+
+async function loadWrappedPhoto(e) {
+  const input = e.currentTarget;
+  const file = input.files?.[0];
+  if (!file) return;
+  const error = $('wrappedPhotoError');
+  error.textContent = '';
+  if (!file.type.startsWith('image/') || file.size > 10 * 1024 * 1024) {
+    error.textContent = 'Choose an image under 10 MB.';
+    input.value = '';
+    return;
+  }
+  input.disabled = $('wrappedPhotoRemove').disabled = $('wrappedExport').disabled = true;
+  $('wrappedPhotoHint').textContent = 'Opening your photo';
+  const url = globalThis.URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    wrappedPhotoImage = image;
+    $('wrappedPhoto').checked = true;
+    redrawTin();
+  } catch {
+    error.textContent = "This image couldn't be opened. Try a JPG or PNG.";
+  } finally {
+    globalThis.URL.revokeObjectURL(url);
+    input.value = '';
+    input.disabled = $('wrappedPhotoRemove').disabled = $('wrappedExport').disabled = false;
+    $('wrappedPhotoHint').textContent = 'Your photo stays here until you close GradeSim. It’s included when you save the card.';
+  }
+}
+
+function generateWrappedData(courses) {
+  const distinct = new Set();
+  const distribution = {};
+  const retakes = {};
+  const sems = new Map();
+  let fails = 0, weighted = 0, units = 0, coursesCount = 0, passedUnits = 0, best = null, worst = null;
+
+  courses.forEach(course => {
+    const code = (course.courseCode || '').trim();
+    // Same rules as the GWA: no PE, HK or NSTP, and nothing the user left out.
+    if (NON_GWA_PREFIX.test(code) || excludedCourses.has(courseIdOf(course))) return;
+    const gradeStr = (course.grade || '').toString().toUpperCase().trim();
+    distinct.add(gradeStr);
+    if (NON_NUMERIC_GRADES.includes(gradeStr)) return;
+    const g = parseFloat(course.grade);
+    const u = course.units || 0;
+    if (isNaN(g) || g < 1 || g > 5 || !u) return;
+    const name = course.term || `${course.academicYear} - ${course.semester}`;
+    const s = sems.get(name) || { w: 0, u: 0, abs: amisTermToAbs(course.termId) ?? 0 };
+    s.w += g * u;
+    s.u += u;
+    sems.set(name, s);
+    distribution[g.toFixed(2)] = (distribution[g.toFixed(2)] || 0) + 1;
+    retakes[code.toUpperCase()] = (retakes[code.toUpperCase()] || 0) + 1;
+    if (g === 5) fails++;
+    if (!best || g < best.grade) best = { code, grade: g };
+    if (g < 5 && (!worst || g > worst.grade)) worst = { code, grade: g };
+    weighted += g * u;
+    units += u;
+    coursesCount++;
+    if (g <= 3) passedUnits += u;
+  });
+
+  let mostRetaken = null;
+  Object.entries(retakes).forEach(([code, count]) => {
+    if (count > 1 && (!mostRetaken || count > mostRetaken.count)) mostRetaken = { code, count };
+  });
+
+  const semList = Array.from(sems, ([name, s]) => ({ name, gwa: s.w / s.u, abs: s.abs })).sort((a, b) => a.abs - b.abs);
+  let comeback = null;
+  semList.forEach((s, i) => {
+    const up = i ? semList[i - 1].gwa - s.gwa : 0;
+    if (up >= 0.1 && (!comeback || up > comeback.up)) comeback = { sem: s, up };
+  });
+  return {
+    gwa: units ? weighted / units : 0,
+    totalUnits: units, totalCourses: coursesCount,
+    passedUnits, distinct, numericKinds: Object.keys(distribution).length, fails, best, worst, mostRetaken,
+    semList, comeback,
+    bestSem: semList.reduce((a, s) => (!a || s.gwa < a.gwa ? s : a), null),
+    worstSem: semList.reduce((a, s) => (!a || s.gwa > a.gwa ? s : a), null),
+  };
+}
+
+// Each panel is plain data. wrappedPanel() shows it, and drawTinFrame() paints
+// the cards that sit on Reann Vargas's art.
+function generateWrappedPanels(data, courses, pick) {
+  return [
+    generateThisSemPanel(data, courses, pick),
+    generateGWAPanel(data),
+    generateSemesterPanel(data),
+    generateHighlightsPanel(data),
+    generateCollectorPanel(data),
+    generateProgressPanel(data),
+  ];
+}
+
+function simpleStanding(mode, gwa, opts = {}) {
+  if (mode === 'sem') {
+    if (gwa <= 1.45) return { label: 'University Scholar', filled: 5, highlighted: true };
+    if (gwa <= 1.75) return { label: 'College Scholar', filled: 4, highlighted: true };
+    if (gwa <= 2.0) return { label: 'Honor Roll', filled: 3, highlighted: true };
+    return gwa <= 3 ? { label: 'Good Standing', filled: 2, highlighted: false } : { label: 'Needs Improvement', filled: 1, highlighted: false };
+  }
+  if ((opts.units ?? 1) > 0 && gwa > 0) {
+    if (gwa <= 1.20) return { label: 'Summa cum laude track', filled: 5, highlighted: true };
+    if (gwa <= 1.45) return { label: 'Magna cum laude track', filled: 4, highlighted: true };
+    if (gwa <= 1.75) return { label: 'Cum laude track', filled: 3, highlighted: true };
+  }
+  return gwa <= 3.0 ? { label: 'Good standing', filled: 2, highlighted: false } : { label: 'Keep going', filled: 1, highlighted: false };
+}
+
+function generateThisSemPanel(data, courses, pick = data.semList.length - 1) {
+  if (!data.semList.length) return null;
+  const n = Math.min(pick, data.semList.length - 1) + 1;
+  const sem = data.semList[n - 1];
+  const inSem = courses.filter(c => semKeyOf(c) === sem.name);
+  const taken = inSem.filter(c => !NON_GWA_PREFIX.test((c.courseCode || '').trim()));
+  const group = calculateGroupGWA(taken);
+  const held = inSem.some(c => NON_GWA_PREFIX.test((c.courseCode || '').trim()) && ((c.grade || '').toString().toUpperCase().trim() === 'INC' || parseFloat(c.grade) > 3));
+  const scholar = !held && !group.hasFailOrInc && group.totalUnits > 0
+    ? (group.gwa <= 1.45 ? 'University Scholar' : group.gwa <= 1.75 ? 'College Scholar' : group.gwa <= 2.0 ? 'Honor Roll' : null) : null;
+  const stand = simpleStanding('sem', sem.gwa, { scholar, units: group.totalUnits });
+  const semCourses = taken.filter(c => {
+    if (excludedCourses.has(courseIdOf(c))) return false;
+    const gs = (c.grade || '').toString().toUpperCase().trim();
+    if (NON_NUMERIC_GRADES.includes(gs)) return false;
+    const g = parseFloat(c.grade);
+    return !isNaN(g) && g >= 1 && g <= 5 && (c.units || 0) > 0;
+  }).length;
+  const g = sem.gwa;
+  const title = scholar || (g <= 1.75 ? 'Uno-heavy sem'
+    : g <= 2.0 ? 'Solid sem'
+    : g <= 2.5 ? 'Steady sem'
+    : g <= 3.0 ? 'Survived the sem'
+    : 'Bawi next sem');
+  return {
+    emoji: '🍓', title, value: g.toFixed(4), subtitle: sem.name, message: '',
+    units: group.totalUnits, courses: semCourses,
+    standing: stand.label, filled: stand.filled, highlighted: stand.highlighted, frame: 'sem',
+  };
+}
+
+function generateGWAPanel(data) {
+  const gwa = data.gwa;
+  const stand = gwa > 0 ? simpleStanding('overall', gwa, { units: data.totalUnits }) : null;
+  const tiers = [
+    [0, '📚', 'No grades yet', "Freshie ka ba? Or di pa nag-uupload ng grades si registrar. Either way, good luck this sem."],
+    [1.20, '🏆', 'Summa material', "Grabe naman 'to. Penge tips naman. Seryoso, pano mo nagagawa 'yan habang may social life?"],
+    [1.45, '⭐', 'Magna tingz', 'Consistent high grades. Ikaw yung type na maayos notes tapos hinahanap ka ng groupmates pag may exam.'],
+    [1.75, '🎯', 'Cum laude szn', 'Solid GWA. Di ka nag-slack off pero di rin naman nagpaka-robot. Balance talaga.'],
+    [2.00, '🌟', 'Honor roll', 'Pasok sa honors. May hirap-hirap pero kinaya mo naman. Proud of u.'],
+    [2.50, '💪', 'Pasang-alam', 'Passing is passing. May mga sem na mabigat talaga, wag ka maguilty. Nasa UP ka pa rin.'],
+    [3.00, '🎮', 'Survival mode', 'Nandito ka pa, that counts. Minsan ganyan talaga UP. Basta graduate, panalo.'],
+    [Infinity, '🌱', 'Comeback arc', "Mababa man ngayon, pwede pa 'yan i-improve. Marami nang naka-recover from this. Kaya mo 'yan."],
+  ];
+  const [, emoji, title, message] = gwa === 0 ? tiers[0] : tiers.slice(1).find(t => gwa <= t[0]);
+  return {
+    emoji, title, value: gwa > 0 ? gwa.toFixed(4) : '--', subtitle: 'My Elbi GWA', message,
+    units: data.totalUnits, courses: data.totalCourses,
+    standing: stand?.label, filled: stand?.filled, highlighted: stand?.highlighted,
+    frame: gwa > 0 && 'id',
+  };
+}
+
+function generateSemesterPanel(data) {
+  const n = data.semList.length;
+  const b = data.bestSem;
+  if (!b) return { emoji: '📅', title: 'Sem stats', value: '--', subtitle: 'No sem has grades yet', message: 'Check back once grades are in.' };
+  const highlights = [{ label: '🏆 Best sem', name: b.name, detail: `GWA ${b.gwa.toFixed(4)}` }];
+  const t = data.worstSem;
+  const up = data.comeback;
+  if (up && up.sem.name !== b.name) highlights.push({ label: '📈 Comeback sem', name: up.sem.name, detail: `GWA ${up.sem.gwa.toFixed(4)}. Up ${up.up.toFixed(2)} from the sem before` });
+  else if (t && t.name !== b.name) {
+    highlights.push({ label: '📈 Toughest sem', name: t.name, detail: `GWA ${t.gwa.toFixed(4)}` });
+  }
+  const message = n >= 8 ? `${n} sems done. Almost there.`
+    : n >= 6 ? `${n} sems done. The end is in sight.`
+    : n >= 4 ? `${n} sems in. You're halfway through.`
+    : n >= 2 ? `${n} sems down, many more to go.`
+    : 'Just getting started. Enjoy the ride.';
+  return { emoji: '📅', title: 'Sem stats', value: String(n), subtitle: n === 1 ? 'sem with grades' : 'sems with grades', message, highlights, frame: 'tin', sems: data.semList.map(s => s.gwa) };
+}
+
+function generateHighlightsPanel(data) {
+  const highlights = [];
+  if (data.best) highlights.push({ label: '🏆 Best grade', name: data.best.code, detail: `Grade ${data.best.grade.toFixed(2)}` });
+  if (data.worst) highlights.push({ label: '📈 Lowest grade', name: data.worst.code, detail: `Grade ${data.worst.grade.toFixed(2)}` });
+  if (data.mostRetaken) highlights.push({ label: '🔄 Most retaken', name: data.mostRetaken.code, detail: `Taken ${data.mostRetaken.count} times` });
+  return {
+    emoji: '🫴', title: 'Your highlights', highlights,
+    subtitle: highlights.length ? null : 'Pass a course to see your highlights.',
+    message: 'Every course counts toward the diploma.',
+    extra: `${data.passedUnits} units passed`, frame: data.best && 'tray',
+  };
+}
+
+function generateCollectorPanel(data) {
+  const total = data.distinct.size;
+  const [emoji, title, message] =
+    total >= 10 ? ['🎰', 'Full collection', "You've seen it all, from 1.00 to 5.00 plus S, U, INC and DRP. Your transcript tells a story."]
+    : total >= 7 ? ['🃏', 'Variety pack', "A bit of everything. You've taken very different kinds of courses with different outcomes."]
+    : total >= 4 ? ['🎲', 'Mixed bag', 'Some ups, some downs. Pretty normal for most students tbh.']
+    : data.numericKinds === 1 && data.gwa <= 1.5 ? ['🎯', 'One-track mind', "Same high grade over and over? That's rare consistency. How."]
+    : ['📊', 'Steady grades', "You stick to a range. Predictable in a good way. You know what you're doing."];
+  const badges = Array.from(data.distinct).filter(Boolean).sort()
+    .map(text => ({ text, special: NON_NUMERIC_GRADES.includes(text) }));
+  const f = data.fails;
+  const extra = f === 0 ? 'Zero 5.00s' : f === 1 ? 'One 5.00' : `${f} 5.00s`;
+  return { emoji, title, value: String(total), subtitle: total === 1 ? 'kind of grade' : 'kinds of grades', badges, message, extra, frame: total > 0 && 'note' };
+}
+
+function generateProgressPanel(data) {
+  const totalRequired = getCurrentCurriculum()?.totalUnitsRequired || 155;
+  const done = data.passedUnits;
+  const left = Math.max(0, totalRequired - done);
+  const pct = Math.min(100, Math.round((done / totalRequired) * 100));
+  const [emoji, title, message] =
+    pct >= 100 ? ['🎓', 'Graduation ready', 'All units done. Time to march. Congratulations, you made it.']
+    : pct >= 80 ? ['🚀', 'Almost there', `${left} units left. The finish line is in sight. Last push na 'to.`]
+    : pct >= 60 ? ['⚡', 'Past halfway', `${left} units to go. More than half done, and you've got momentum.`]
+    : pct >= 40 ? ['🌤️', 'Making progress', `${left} units remaining. Take it one sem at a time.`]
+    : pct >= 20 ? ['🌅', 'Early days', `${left} units ahead of you. Plenty of time to figure things out.`]
+    : ['🌱', 'Just starting', `${left} units to complete. It's a marathon, not a sprint.`];
+  return {
+    emoji, title, value: `${pct}%`, subtitle: `${done} of ${totalRequired} units passed`, message,
+    progress: pct / 100, extra: left ? `${left} units to go` : 'All units done', frame: done > 0 && 'open',
+  };
+}
+
+// On-screen Wrapped slide.
+let wrappedYears = 0;
+let wrappedCourses = [];
+
+function wrappedId() {
+  const year = `${['1st', '2nd', '3rd'][wrappedYears - 1] || `${wrappedYears}th`} year`;
+  // The From AMIS mark: grades read from AMIS here, with no removal result and nothing left out.
+  const amis = fetchedAt && !Object.keys(removals).length && !excludedCourses.size
+    ? new Date(fetchedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+  const style = $('wrappedCard').value || 'tin';
+  return {
+    name: $('wrappedName').value.trim(), year, course: $('programSelect').value, show: $('wrappedShow').value || 'none',
+    amis, photo: $('wrappedPhoto').checked, photoImage: wrappedPhotoImage, lunch: style === 'lunch', simple: style === 'simple',
+  };
+}
+
+const GWA_SHOWS = ['none', 'xx', 'bx', 'xc', 'bc', 'full'];
+const gwaShows = { id: 'none', sem: 'full' };
+const cardStyles = { id: 'tin', sem: 'tin' };
+
+// A GWA written the way students post it, like 1.xx or 1.8x. Two decimals are cut, not rounded.
+function shownGwa(value = '', show = 'none') {
+  const [a, d = ''] = value.split('.');
+  if (show === 'none' || !d) return '';
+  if (show === 'full') return value;
+  return `${a}.${{ xx: 'xx', bx: `${d[0]}x`, xc: `x${d[1]}`, bc: d.slice(0, 2) }[show]}`;
+}
+
+const tinImages = {};
+const bareLabel = label => label.replace(/^\P{L}+/u, '');
+const FRAMES = { sem: 'tin-stats', id: 'tin-id', tin: 'tin', note: 'tin', tray: 'tray', open: 'tin-red' };
+const INK = '#1c1917', SOFT = '#4a3f3c', RED = '#7b1113', URL = 'gradesim.uplb.tools';
+const CREDIT = 'Design by Reann Vargas';
+
+async function drawSimpleGwaCard(canvas, data) {
+  const font = '"Figtree", system-ui, sans-serif';
+  const W = 1080, H = 1920, cx = W / 2;
+  const MAROON = '#7b1113', INK_C = '#1c1917', MUTED = '#78716c', FAINT = '#a8a29e', BORDER = '#e6ddd4';
+  try {
+    await Promise.all([document.fonts.load(`800 96px ${font}`), document.fonts.load(`600 36px ${font}`)]);
+  } catch { /* system fonts are fine */ }
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  if (data.backgroundImage) {
+    const scale = Math.max(W / data.backgroundImage.naturalWidth, H / data.backgroundImage.naturalHeight);
+    const sw = W / scale, sh = H / scale;
+    ctx.drawImage(data.backgroundImage, (data.backgroundImage.naturalWidth - sw) / 2, (data.backgroundImage.naturalHeight - sh) / 2, sw, sh, 0, 0, W, H);
+    ctx.fillStyle = 'rgba(247, 243, 238, 0.72)';
+    ctx.fillRect(0, 0, W, H);
+  } else {
+    ctx.fillStyle = '#f7f3ee';
+    ctx.fillRect(0, 0, W, H);
+  }
+  ctx.fillStyle = 'rgba(123, 17, 19, 0.035)';
+  ctx.beginPath();
+  ctx.arc(W - 80, 180, 440, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(100, H - 180, 380, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = `700 36px ${font}`;
+  const word = 'Elbi GradeSim';
+  const startX = cx - (36 + 16 + ctx.measureText(word).width) / 2;
+  ctx.fillStyle = '#2a8f55';
+  ctx.beginPath();
+  ctx.moveTo(startX + 18, 178);
+  ctx.lineTo(startX, 206);
+  ctx.lineTo(startX + 18, 246);
+  ctx.lineTo(startX + 36, 206);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = INK_C;
+  ctx.textAlign = 'left';
+  ctx.fillText(word, startX + 52, 224);
+
+  const cardX = 96, cardY = 330, cardW = W - cardX * 2, cardH = 1230;
+  ctx.save();
+  ctx.shadowColor = 'rgba(28, 25, 23, 0.07)';
+  ctx.shadowBlur = 48;
+  ctx.shadowOffsetY = 18;
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.roundRect(cardX, cardY, cardW, cardH, 48);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.roundRect(cardX, cardY, cardW, cardH, 48);
+  ctx.clip();
+  ctx.fillStyle = MAROON;
+  ctx.fillRect(cardX, cardY, cardW, 14);
+  ctx.restore();
+
+  ctx.strokeStyle = BORDER;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(cardX, cardY, cardW, cardH, 48);
+  ctx.stroke();
+
+  ctx.textAlign = 'center';
+  const headerLine = data.program ? `${data.termLabel}  ·  ${data.program}` : data.termLabel;
+  ctx.font = `600 34px ${font}`;
+  ctx.fillStyle = MUTED;
+  ctx.fillText(headerLine, cx, 492, cardW - 120);
+
+  const gwaShown = shownGwa(data.gwa, data.show || 'full') || '••••';
+  ctx.font = `800 220px ${font}`;
+  ctx.fillStyle = MAROON;
+  ctx.fillText(gwaShown, cx, 775, cardW - 120);
+
+  ctx.font = `700 24px ${font}`;
+  ctx.fillStyle = FAINT;
+  ctx.fillText(data.mode === 'sem' ? 'SEMESTER GWA' : 'GENERAL WEIGHTED AVERAGE', cx, 855);
+
+  ctx.font = `700 34px ${font}`;
+  const pillW = Math.min(cardW - 120, ctx.measureText(data.standing).width + 88);
+  const pillH = 68, pillY = 928;
+  ctx.fillStyle = data.highlighted ? 'rgba(123, 17, 19, 0.08)' : '#f4f0eb';
+  ctx.beginPath();
+  ctx.roundRect(cx - pillW / 2, pillY, pillW, pillH, 34);
+  ctx.fill();
+  ctx.strokeStyle = data.highlighted ? 'rgba(123, 17, 19, 0.22)' : '#e5ddd5';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = data.highlighted ? MAROON : '#44403c';
+  ctx.fillText(data.standing, cx, pillY + 45, pillW - 44);
+
+  const barW = 640, segGap = 14, segW = (barW - segGap * 4) / 5;
+  const barX = cx - barW / 2, barY = 1072;
+  const filled = Math.max(1, Math.min(5, data.filled || 1));
+  for (let i = 0; i < 5; i++) {
+    ctx.fillStyle = i < filled ? MAROON : '#ebe4dc';
+    ctx.beginPath();
+    ctx.roundRect(barX + i * (segW + segGap), barY, segW, 14, 7);
+    ctx.fill();
+  }
+  ctx.font = `600 22px ${font}`;
+  ctx.fillStyle = FAINT;
+  ctx.textAlign = 'left';
+  ctx.fillText('3.00', barX, barY + 52);
+  ctx.textAlign = 'right';
+  ctx.fillText('1.00', barX + barW, barY + 52);
+
+  ctx.strokeStyle = '#efe9e2';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cardX + 84, 1210);
+  ctx.lineTo(cardX + cardW - 84, 1210);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(cx, 1280);
+  ctx.lineTo(cx, 1405);
+  ctx.stroke();
+
+  ctx.textAlign = 'center';
+  [[cx - 195, String(data.units), 'UNITS'], [cx + 195, String(data.courses), 'COURSES']].forEach(([x, val, label]) => {
+    ctx.font = `800 66px ${font}`;
+    ctx.fillStyle = INK_C;
+    ctx.fillText(val, x, 1348, 280);
+    ctx.font = `600 24px ${font}`;
+    ctx.fillStyle = MUTED;
+    ctx.fillText(label, x, 1396);
+  });
+
+  if (data.amis) {
+    ctx.font = `600 26px ${font}`;
+    const label = `From AMIS · ${data.amis}`;
+    const bw = Math.min(cardW - 120, ctx.measureText(label).width + 82);
+    const bx = cx - bw / 2, by = 1460;
+    ctx.fillStyle = '#ecf7f0';
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bw, 48, 24);
+    ctx.fill();
+    ctx.fillStyle = '#1b7a43';
+    ctx.beginPath();
+    ctx.arc(bx + 28, by + 24, 11, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(bx + 22.5, by + 24.5);
+    ctx.lineTo(bx + 26.5, by + 28.5);
+    ctx.lineTo(bx + 34, by + 19.5);
+    ctx.stroke();
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#1b7a43';
+    ctx.fillText(label, bx + 50, by + 33, bw - 68);
+  }
+
+  ctx.textAlign = 'center';
+  ctx.font = `600 30px ${font}`;
+  ctx.fillStyle = MUTED;
+  ctx.fillText(URL, cx, 1715);
+  return canvas;
+}
+
+// Reann Vargas's pages. Each tin, tray and note is tilted, so text is drawn turned with it.
+async function drawTinFrame(canvas, p, cardId) {
+  const font = '"Figtree", system-ui, sans-serif';
+  const id = cardId || wrappedId();
+  if (id.simple && (p.frame === 'sem' || p.frame === 'id')) {
+    return drawSimpleGwaCard(canvas, {
+      mode: p.frame === 'sem' ? 'sem' : 'overall',
+      gwa: p.value,
+      show: id.show || 'full',
+      termLabel: p.frame === 'sem' ? (p.subtitle || '') : 'Overall GWA',
+      standing: p.standing || p.title,
+      filled: p.filled || 2,
+      highlighted: !!p.highlighted,
+      units: p.units ?? 0,
+      courses: p.courses ?? 0,
+      program: id.course || undefined,
+      amis: id.amis || undefined,
+    });
+  }
+  const lunch = p.frame === 'sem' && id.lunch;
+  const src = `frames/${lunch ? 'lunch' : FRAMES[p.frame]}.jpg`;
+  const img = tinImages[src] ||= Object.assign(new Image(), { src });
+  await Promise.all([img.decode(), document.fonts.load(`800 88px ${font}`)]);
+  canvas.width = 1080;
+  canvas.height = 1920;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0, 1080, 1920);
+  ctx.textAlign = 'center';
+  const at = (x, y, turn, draw) => {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(turn);
+    draw();
+    ctx.restore();
+  };
+  const text = (t, weight, size, color, y, max = 1080, x = 0) => {
+    do ctx.font = `${weight} ${size}px ${font}`;
+    while (ctx.measureText(t).width > max && --size > 24);
+    ctx.fillStyle = color;
+    ctx.fillText(t, x, y, max);
+  };
+  const shadow = blur => {
+    ctx.shadowColor = 'rgba(0,0,0,0.35)';
+    ctx.shadowBlur = blur;
+    ctx.shadowOffsetY = blur / 3;
+  };
+  // A cream label on the picnic cloth or grass.
+  const tag = (t, size, x, y, turn) => at(x, y, turn, () => {
+    ctx.font = `800 ${size}px ${font}`;
+    const w = ctx.measureText(t).width + size * 1.4;
+    ctx.save();
+    shadow(16);
+    ctx.fillStyle = '#fbf5ea';
+    ctx.beginPath();
+    ctx.roundRect(-w / 2, -size * 0.95, w, size * 1.5, 10);
+    ctx.fill();
+    ctx.restore();
+    text(t, 800, size, INK, size * 0.18);
+  });
+  const star = (x, y, r, turn) => at(x, y, turn, () => {
+    ctx.fillStyle = '#f2c230';
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const a = (Math.PI / 5) * i - Math.PI / 2;
+      const d = i % 2 ? r * 0.45 : r;
+      ctx.lineTo(Math.cos(a) * d, Math.sin(a) * d);
+    }
+    ctx.fill();
+  });
+  const photo = id.photoImage || (tinImages['frames/photo.jpg'] ||= Object.assign(new Image(), { src: 'frames/photo.jpg' }));
+  if (!id.photoImage && id.photo && p.frame !== 'id' && p.frame !== 'sem') await photo.decode();
+  const drawPhoto = (w, h) => {
+    const scale = Math.max(w / photo.naturalWidth, h / photo.naturalHeight);
+    const sw = w / scale;
+    const sh = h / scale;
+    ctx.drawImage(photo, (photo.naturalWidth - sw) / 2, (photo.naturalHeight - sh) / 2, sw, sh, -w / 2, -h / 2, w, h);
+  };
+  if (id.photoImage && p.frame === 'id') at(292, 775, -0.184, () => drawPhoto(296, 318));
+  if (id.photoImage && p.frame === 'sem') {
+    ctx.save();
+    ctx.beginPath();
+    if (lunch) ctx.arc(203, 1057, 80, 0, Math.PI * 2);
+    else [[164, 633], [181, 631], [204, 620], [235, 615], [267, 610], [287, 605], [311, 607], [336, 600], [342, 616], [405, 799], [403, 819], [415, 846], [414, 864], [423, 881], [243, 910], [232, 888], [217, 851], [214, 832], [185, 747], [179, 685]].forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+    ctx.closePath();
+    ctx.clip();
+    if (lunch) at(203, 1057, 0, () => drawPhoto(170, 170));
+    else at(294, 754, -0.29, () => drawPhoto(204, 314));
+    ctx.restore();
+  }
+  const polaroid = (x, y, w, turn) => at(x, y, turn, () => {
+    const ph = w * 1.07;
+    ctx.save();
+    shadow(24);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(-w / 2 - 16, -ph / 2 - 16, w + 32, ph + 70);
+    ctx.restore();
+    drawPhoto(w, ph);
+  });
+  const g = shownGwa(p.value, id.show);
+
+  if (id.amis) {
+    const label = `From AMIS, ${id.amis}`;
+    ctx.font = `700 34px ${font}`;
+    const w = ctx.measureText(label).width + 100;
+    ctx.fillStyle = 'rgba(28,25,23,0.88)';
+    ctx.beginPath();
+    ctx.roundRect(60, 262, w, 68, 34);
+    ctx.fill();
+    ctx.fillStyle = '#2a8f55';
+    ctx.beginPath();
+    ctx.arc(100, 296, 20, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(90, 297);
+    ctx.lineTo(98, 305);
+    ctx.lineTo(111, 287);
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'left';
+    ctx.fillText(label, 132, 308);
+    ctx.textAlign = 'center';
+  }
+
+  ctx.font = `600 28px ${font}`;
+  const cw = ctx.measureText(CREDIT).width + 48;
+  ctx.fillStyle = 'rgba(28,25,23,0.82)';
+  ctx.beginPath();
+  const cy = p.frame === 'sem' ? 1646 : 1590;
+  ctx.roundRect(540 - cw / 2, cy, cw, 50, 25);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(CREDIT, 540, cy + 35);
+
+  if (id.photo && (p.frame === 'tin' || p.frame === 'note')) polaroid(728, 498, 264, 0.06);
+  if (id.photo && p.frame === 'tray') polaroid(760, 445, 210, 0.08);
+  if (id.photo && p.frame === 'open') polaroid(845, 425, 215, 0.09);
+
+  // Reann's SEM STATS page. The strips and boxes are tilted, so each value turns with its line.
+  if (p.frame === 'sem') {
+    const [term, ay] = p.subtitle.split(' AY ');
+    const when = ay ? `${term} ${ay}` : term;
+    ctx.textAlign = 'left';
+    (lunch
+      ? [[id.name, 492, 947, 155], [when.replace(' Semester', ' sem'), 510, 1011, 148], [id.course, 513, 1076, 150]]
+      : [[id.name, 548, 612, 245], [when, 552, 713, 265], [id.course, 608, 793, 205]])
+      .forEach(([t, x, y, max]) => at(x, y, lunch ? -0.1 : -0.19, () => text(t, 700, lunch ? 28 : 38, lunch ? '#ffffff' : INK, 0, max)));
+    ctx.textAlign = 'center';
+    if (lunch) {
+      at(837, 1042, 0.05, () => text(String(p.units), 800, 40, '#e3283b', 0, 90));
+      at(755, 1427, 0, () => text(p.title, 800, 30, p.title === 'Honor Roll' || /Scholar$/.test(p.title) ? RED : INK, 0, 190));
+      at(286, 1400, 0, () => {
+        if (!g) return star(0, -24, 34, 0);
+        text(g, 800, 56, '#6b3d12', 5, 175, 4);
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = 10;
+        ctx.strokeStyle = '#6b3d12';
+        ctx.strokeText(g, 4, 5, 175);
+        ctx.strokeStyle = '#ffffff';
+        ctx.strokeText(g, 0, 0, 175);
+        text(g, 800, 56, '#b6671b', 0, 175);
+      });
+      return canvas;
+    }
+    at(411, 1285, -0.203, () => text(String(p.units), 800, 40, INK, 0, 220));
+    at(514, 1410, -0.203, () => text(p.title, 800, 36, p.title === 'Honor Roll' || /Scholar$/.test(p.title) ? RED : INK, 0, 245));
+    at(814, 1260, -0.199, () => {
+      if (!g) return star(0, -18, 28, 0);
+      text('GWA', 700, 25, INK, -34, 175);
+      text(g, 800, 52, RED, 25, 175);
+    });
+    return canvas;
+  }
+
+  if (p.frame === 'id') {
+    ctx.textAlign = 'left';
+    [[id.name, 545, 646, 240], [id.year, 555, 747, 290], [id.course, 598, 842, 265]]
+      .forEach(([t, x, y, max]) => at(x, y, -0.197, () => text(t, 700, 38, INK, 0, max)));
+    ctx.textAlign = 'center';
+    at(595, 1206, -0.195, () => {
+      if (g) {
+        text(g, 800, 180, RED, -15, 700);
+        text(p.title, 800, 60, INK, 72, 700);
+      } else {
+        text(p.title, 800, 114, RED, 5, 700);
+        text('My Elbi GWA tier', 700, 44, INK, 82, 700);
+      }
+      text(`Make yours on ${URL}`, 600, 34, SOFT, 150, 700);
+    });
+    return canvas;
+  }
+
+  if (p.frame === 'tin') {
+    at(500, 690, -0.184, () => {
+      text(`${p.value} ${p.value === '1' ? 'sem' : 'sems'} done`, 800, 64, INK, -95, id.photo ? 310 : 620, id.photo ? -155 : 0);
+      const g = p.sems;
+      if (g.length > 1) {
+        const x = i => -290 + (550 * i) / (g.length - 1);
+        const y = v => 48 + ((Math.min(3, Math.max(1, v)) - 1) / 2) * 105;
+        ctx.strokeStyle = RED;
+        ctx.lineWidth = 8;
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        g.forEach((v, i) => (i ? ctx.lineTo(x(i), y(v)) : ctx.moveTo(x(i), y(v))));
+        ctx.stroke();
+        ctx.fillStyle = RED;
+        g.forEach((v, i) => {
+          ctx.beginPath();
+          ctx.arc(x(i), y(v), 13, 0, Math.PI * 2);
+          ctx.fill();
+        });
+      }
+    });
+    at(595, 1215, -0.188, () => text(URL, 600, 30, SOFT, 192));
+    p.highlights.forEach((x, i) => at(595, 1215, -0.188, () => {
+      const y = p.highlights.length > 1 ? i * 178 - 150 : -55;
+      text(bareLabel(x.label), 600, 34, SOFT, y);
+      text(x.name, 800, 56, INK, y + 58, 690);
+      text(x.detail, 700, 36, RED, y + 108, 690);
+    }));
+    return canvas;
+  }
+
+  if (p.frame === 'note') {
+    const badges = p.badges.slice(0, 12);
+    at(330, 775, -0.184, () => badges.forEach((b, i) => {
+      const cx = ((i % 3) - 1) * 126;
+      const cy = (Math.floor(i / 3) - (Math.ceil(badges.length / 3) - 1) / 2) * 76;
+      ctx.fillStyle = b.special ? INK : RED;
+      ctx.beginPath();
+      ctx.roundRect(cx - 56, cy - 29, 112, 58, 29);
+      ctx.fill();
+      text(b.text, 800, 32, '#ffffff', cy + 11, 96, cx);
+    }));
+    at(722, id.photo ? 765 : 700, -0.184, () => {
+      text(p.value, 800, id.photo ? 120 : 150, RED, 25, 250);
+      text(p.subtitle, 700, 34, INK, 80, 250);
+    });
+    at(595, 1215, -0.188, () => {
+      text('My grade collection', 600, 36, SOFT, -115);
+      text(p.title, 800, 80, INK, -25, 680);
+      text(p.extra, 700, 44, RED, 50, 680);
+      text(URL, 600, 34, SOFT, 155);
+    });
+    return canvas;
+  }
+
+  if (p.frame === 'tray') {
+    const [best, low, kept] = p.highlights;
+    tag('My highlights', 58, 355, 525, -0.108);
+    at(374, 1072, -0.108, () => {
+      text(bareLabel(best.label), 600, 34, SOFT, -130, 310);
+      text(best.name, 800, 74, INK, -45, 310);
+      text(best.detail.replace('Grade ', ''), 800, 140, RED, 112, 310);
+    });
+    const corner = (x, y, hl, fallback) => at(x, y, -0.108, () => {
+      const [label, name, detail] = hl ? [bareLabel(hl.label), hl.name, hl.detail] : fallback;
+      if (!detail) {
+        text(label, 600, 32, SOFT, -24, 285);
+        text(name, 800, 48, INK, 34, 285);
+        return;
+      }
+      text(label, 600, 32, SOFT, -50, 285);
+      text(name, 800, 52, INK, 12, 285);
+      text(detail, 700, 32, RED, 62, 285);
+    });
+    corner(830, 848, low, ['', '', '']);
+    corner(870, 1175, kept, ['So far', p.extra, '']);
+    tag(URL, 34, 540, 1515, 0);
+    return canvas;
+  }
+
+  at(id.photo ? 415 : 495, id.photo ? 710 : 695, -0.17, () => {
+    const max = id.photo ? 480 : 680;
+    text(p.title, 800, id.photo ? 56 : 64, INK, -125, max);
+    text(p.value, 800, id.photo ? 180 : 200, RED, 52, max);
+    text(p.subtitle, 700, id.photo ? 38 : 42, INK, 128, max);
+  });
+  at(582, 1215, -0.183, () => {
+    const w = 620;
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.beginPath();
+    ctx.roundRect(-w / 2, -85, w, 46, 23);
+    ctx.fill();
+    ctx.fillStyle = RED;
+    ctx.beginPath();
+    ctx.roundRect(-w / 2, -85, Math.max(46, w * p.progress), 46, 23);
+    ctx.fill();
+    ctx.shadowColor = 'rgba(0,0,0,0.5)';
+    ctx.shadowBlur = 10;
+    text(p.extra, 800, 62, '#ffffff', 42, 680);
+    text(URL, 600, 36, '#ffffff', 128);
+  });
+  return canvas;
+}
+
+function tinCanvas(p) {
+  const tier = p.frame === 'id' || p.frame === 'sem';
+  const id = wrappedId();
+  const shown = tier && id.show !== 'none' && `GWA ${shownGwa(p.value, id.show)}`;
+  const highlights = p.highlights || [];
+  const label = [p.title, shown, id.amis && `from AMIS on ${id.amis}`, !tier && [p.value, p.subtitle].filter(Boolean).join(' '), p.frame === 'sem' ? `${p.units} units` : p.extra, ...highlights.map(x => `${bareLabel(x.label)} ${x.name}, ${x.detail}`), id.simple ? 'simple GWA story card' : 'drawn on a picnic blanket'].filter(Boolean).join(', ');
+  const canvas = h('canvas', { class: 'panel-frame', role: 'img', 'aria-label': label });
+  drawTinFrame(canvas, p);
+  return canvas;
+}
+
+function redrawTin() {
+  if ($('wrappedPanel').querySelector('canvas')) updateWrappedDisplay();
+}
+
+function wrappedPanel(p) {
+  if (p.frame) return [tinCanvas(p)];
+  return [
+    h('div', { class: 'panel-emoji', 'aria-hidden': 'true' }, p.emoji),
+    h('h3', { class: 'panel-title' }, p.title),
+    p.value && h('div', { class: 'panel-value' }, p.value),
+    p.subtitle && h('div', { class: 'panel-subtitle' }, p.subtitle),
+    p.message && h('p', { class: 'panel-message' }, p.message),
+  ];
+}
+
+function displayWrapped(courses) {
+  wrappedCourses = courses;
+  const data = generateWrappedData(courses);
+  wrappedPanels = generateWrappedPanels(data, courses).filter(Boolean);
+  $('wrappedSem').replaceChildren(...data.semList.map((s, i) => h('option', { value: i }, s.name)));
+  $('wrappedSem').value = data.semList.length - 1;
+  wrappedYears = new Set(courses.map(c => c.academicYear).filter(Boolean)).size;
+  wrappedCurrentPanel = 0;
+  updateWrappedDisplay();
+}
+
+function updateWrappedDisplay() {
+  if (!wrappedPanels.length) return;
+  const p = wrappedPanels[wrappedCurrentPanel];
+  const isTier = p.frame === 'id' || p.frame === 'sem';
+  if (isTier) {
+    const opts = p.frame === 'sem'
+      ? [['tin', 'Tin'], ['lunch', 'Lunch tray'], ['simple', 'Simple']]
+      : [['tin', 'Tin'], ['simple', 'Simple']];
+    $('wrappedCard').replaceChildren(...opts.map(([v, label]) => h('option', { value: v }, label)));
+    $('wrappedCard').value = cardStyles[p.frame] || 'tin';
+  }
+  const isSimple = isTier && cardStyles[p.frame] === 'simple';
+  $('wrappedShow').replaceChildren(...GWA_SHOWS.map(k => h('option', { value: k }, k === 'none' ? 'Tier only' : shownGwa(p.value, k))));
+  $('wrappedShow').value = gwaShows[p.frame] || 'none';
+  $('wrappedPanel').replaceChildren(...flat(wrappedPanel(p)));
+  $('wrappedId').hidden = !p.frame;
+  $('wrappedId').querySelectorAll('.wrapped-gwa').forEach(el => (el.hidden = !isTier));
+  $('wrappedId').querySelectorAll('.wrapped-style').forEach(el => (el.hidden = !isTier));
+  $('wrappedId').querySelectorAll('.wrapped-photo').forEach(el => (el.hidden = isTier));
+  $('wrappedId').querySelectorAll('.wrapped-photo-file').forEach(el => (el.hidden = !p.frame || isSimple));
+  $('wrappedPhotoRemove').hidden = !wrappedPhotoImage || isSimple;
+  $('wrappedId').querySelectorAll('.wrapped-name').forEach(el => (el.hidden = !isTier || isSimple));
+  $('wrappedId').querySelectorAll('.wrapped-sem').forEach(el => (el.hidden = p.frame !== 'sem'));
+  $('wrappedAmisHint').hidden = !p.frame || !!wrappedId().amis;
+  $('wrappedExport').hidden = !p.frame;
+  $('wrappedProgress').textContent = `${wrappedCurrentPanel + 1} of ${wrappedPanels.length}`;
+  $('wrappedPrev').disabled = wrappedCurrentPanel === 0;
+  $('wrappedNext').disabled = wrappedCurrentPanel === wrappedPanels.length - 1;
+}
+
+function navigateWrapped(direction) {
+  const newIndex = wrappedCurrentPanel + direction;
+  if (newIndex >= 0 && newIndex < wrappedPanels.length) {
+    wrappedCurrentPanel = newIndex;
+    updateWrappedDisplay();
+  }
+}
+
+async function exportWrappedToPNG() {
+  const p = wrappedPanels[wrappedCurrentPanel];
+  if (!p?.frame) return;
+  const isSimple = (p.frame === 'id' || p.frame === 'sem') && cardStyles[p.frame] === 'simple';
+  const canvas = await drawTinFrame(document.createElement('canvas'), p);
+  h('a', {
+    download: `gradesim-wrapped-${wrappedCurrentPanel + 1}.${isSimple ? 'png' : 'jpg'}`,
+    href: canvas.toDataURL(isSimple ? 'image/png' : 'image/jpeg', 0.92),
+  }).click();
+}
+
+/* ---------- Simple GWA story card (Grades tab) ---------- */
+
+let simpleCardTerms = [];
+let simpleCardPhotoImage;
+
+function initializeSimpleCard() {
+  $('simpleCardShow').replaceChildren(...['full', 'bc', 'bx', 'xc', 'xx'].map(k => h('option', { value: k }, k)));
+  $('simpleCardShow').value = 'full';
+  $('shareGwaBtn').addEventListener('click', () => {
+    const panel = $('simpleCardPanel');
+    const open = !panel.hidden;
+    panel.hidden = open;
+    $('shareGwaBtn').setAttribute('aria-expanded', String(!open));
+    if (!open) renderSimpleCardPanel();
+  });
+  $('simpleCardClose').addEventListener('click', () => {
+    $('simpleCardPanel').hidden = true;
+    $('shareGwaBtn').setAttribute('aria-expanded', 'false');
+  });
+  $('simpleCardName').addEventListener('input', renderSimpleCardPanel);
+  $('simpleCardScope').addEventListener('change', renderSimpleCardPanel);
+  $('simpleCardShow').addEventListener('change', renderSimpleCardPanel);
+  $('simpleCardPhotoFile').addEventListener('change', async e => {
+    const input = e.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+    const error = $('simpleCardPhotoError');
+    error.textContent = '';
+    if (!file.type.startsWith('image/') || file.size > 10 * 1024 * 1024) {
+      error.textContent = 'Choose an image under 10 MB.';
+      input.value = '';
+      return;
+    }
+    const url = globalThis.URL.createObjectURL(file);
+    try {
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      simpleCardPhotoImage = image;
+      $('simpleCardPhotoRemove').hidden = false;
+      renderSimpleCardPanel();
+    } catch {
+      error.textContent = "This image couldn't be opened. Try a JPG or PNG.";
+    } finally {
+      globalThis.URL.revokeObjectURL(url);
+      input.value = '';
+    }
+  });
+  $('simpleCardPhotoRemove').addEventListener('click', () => {
+    simpleCardPhotoImage = undefined;
+    $('simpleCardPhotoError').textContent = '';
+    $('simpleCardPhotoRemove').hidden = true;
+    renderSimpleCardPanel();
+  });
+  $('programSelect').addEventListener('change', () => {
+    if (!$('simpleCardPanel').hidden) renderSimpleCardPanel();
+  });
+  $('simpleCardSave').addEventListener('click', async () => {
+    const data = currentSimpleCardData();
+    if (!data) return;
+    data.backgroundImage = simpleCardPhotoImage;
+    const canvas = await drawHomeGwaCard(document.createElement('canvas'), data);
+    const scope = $('simpleCardScope').value || 'overall';
+    const slug = scope.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    h('a', { download: `elbi-gradesim-gwa-${slug}.png`, href: canvas.toDataURL('image/png') }).click();
+  });
+}
+
+function updateSimpleCardUI(gradesBySemester, holds) {
+  const hasGwa = (window.gradesData?.gwa || 0) > 0;
+  $('shareGwaBtn').hidden = !hasGwa;
+  if (!hasGwa) {
+    $('simpleCardPanel').hidden = true;
+    $('shareGwaBtn').setAttribute('aria-expanded', 'false');
+    return;
+  }
+  const prev = $('simpleCardScope').value || 'latest';
+  simpleCardTerms = Object.entries(gradesBySemester).map(([label, list]) => {
+    const g = calculateGroupGWA(list);
+    if (!(g.gwa > 0)) return null;
+    if (list.some(c => holds.has(semKeyOf(c)))) g.hasFailOrInc = true;
+    let scholar = null;
+    if (!g.hasFailOrInc) {
+      if (g.gwa <= 1.45) scholar = 'University Scholar';
+      else if (g.gwa <= 1.75) scholar = 'College Scholar';
+      else if (g.gwa <= 2.0) scholar = 'Honor Roll';
+    }
+    const coursesCount = list.filter(c => {
+      if (excludedCourses.has(courseIdOf(c)) || NON_GWA_PREFIX.test((c.courseCode || '').trim())) return false;
+      const gs = (c.grade || '').toString().toUpperCase().trim();
+      if (NON_NUMERIC_GRADES.includes(gs)) return false;
+      const num = parseFloat(c.grade);
+      return !isNaN(num) && num >= 1 && num <= 5 && (c.units || 0) > 0;
+    }).length;
+    return { key: label, label, gwa: g.gwa, units: g.totalUnits, courses: coursesCount, scholar, abs: Math.max(...list.map(c => amisTermToAbs(c.termId) ?? 0)) };
+  }).filter(Boolean).sort((a, b) => b.abs - a.abs);
+
+  $('simpleCardScope').replaceChildren(
+    h('option', { value: 'latest' }, 'Latest semester'),
+    h('option', { value: 'overall' }, 'Overall GWA'),
+    ...simpleCardTerms.map(t => h('option', { value: t.key }, t.label))
+  );
+  $('simpleCardScope').value = prev === 'overall' || simpleCardTerms.some(t => t.key === prev) ? prev : 'latest';
+  if (!$('simpleCardPanel').dataset.initialized) { $('simpleCardPanel').hidden = false; $('simpleCardPanel').dataset.initialized = 'true'; $('shareGwaBtn').setAttribute('aria-expanded', 'true'); }
+  if (!$('simpleCardPanel').hidden) renderSimpleCardPanel();
+}
+
+function currentSimpleCardData() {
+  const gwaData = window.gradesData;
+  if (!gwaData || !(gwaData.gwa > 0)) return null;
+  const amis = fetchedAt && !Object.keys(removals).length && !excludedCourses.size
+    ? new Date(fetchedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+  const program = $('programSelect').value || undefined;
+  const show = $('simpleCardShow').value || 'full';
+  const scope = $('simpleCardScope').value || 'overall';
+  const term = scope === 'latest' ? simpleCardTerms[0] : simpleCardTerms.find(t => t.key === scope);
+  if (term) {
+    const stand = simpleStanding('sem', term.gwa, { scholar: term.scholar, units: term.units });
+    return {
+      mode: 'sem', gwa: term.gwa.toFixed(4), show, termLabel: term.label,
+      standing: stand.label, filled: stand.filled, highlighted: stand.highlighted,
+      units: term.units, courses: term.courses, program, amis: amis || undefined,
+      backgroundImage: simpleCardPhotoImage,
+    };
+  }
+  const stand = simpleStanding('overall', gwaData.gwa, { units: gwaData.totalUnits });
+  return {
+    mode: 'overall', gwa: gwaData.gwa.toFixed(4), show, termLabel: 'Overall GWA',
+    standing: stand.label, filled: stand.filled, highlighted: stand.highlighted,
+    units: gwaData.totalUnits, courses: gwaData.totalCourses, program, amis: amis || undefined,
+    backgroundImage: simpleCardPhotoImage,
+  };
+}
+
+function renderSimpleCardPanel() {
+  const data = currentSimpleCardData();
+  if (!data) return;
+  const shows = ['full', 'bc', 'bx', 'xc', 'xx'];
+  const curShow = $('simpleCardShow').value || 'full';
+  $('simpleCardShow').replaceChildren(...shows.map(k => h('option', { value: k }, shownGwa(data.gwa, k))));
+  $('simpleCardShow').value = shows.includes(curShow) ? curShow : 'full';
+  const canvas = $('simpleCardCanvas');
+  canvas.setAttribute('aria-label', `${data.termLabel}, GWA ${shownGwa(data.gwa, data.show)}, ${data.standing}`);
+  drawHomeGwaCard(canvas, data);
+}
+
+function drawHomeGwaCard(canvas, data) {
+  return drawTinFrame(canvas, { frame: data.mode === 'sem' ? 'sem' : 'id', title: data.standing, value: data.gwa, subtitle: data.termLabel, units: data.units }, { name: $('simpleCardName').value.trim(), year: '', course: data.program || '', show: data.show, amis: data.amis, photoImage: data.backgroundImage });
+}
+
+/* ---------- Grade refresh, backup and clear data (platform) ---------- */
+
+const SYNC_ERRORS = {
+  'not-logged-in': 'Log in to AMIS, then press Refresh.',
+  'amis-error': "AMIS didn't answer. Check that AMIS opens in a tab, then press Refresh.",
+  'no-tab': 'Open AMIS in a tab first.',
+  'no-answer': 'Reload your AMIS tab once, then press Refresh.',
+};
+
+// Show a refresh problem, or clear it with null. With no grades yet it goes in the empty card.
+let syncError = null;
+function showSyncError(code) {
+  syncError = code;
+  if (!$('noData').classList.contains('hidden')) {
+    $('noDataHint').textContent = SYNC_ERRORS[code] || 'Log in to AMIS in a tab, then press Refresh.';
+    $('syncNotice').replaceChildren();
+    return;
+  }
+  showNotice($('syncNotice'), SYNC_ERRORS[code] && {
+    tone: 'warn', icon: 'alert', body: SYNC_ERRORS[code],
+    action: (code === 'no-tab' || code === 'not-logged-in') && button({
+      variant: 'text', text: 'Open AMIS', icon: 'external',
+      onclick: () => chrome.tabs.create({ url: 'https://amis.uplb.edu.ph/' }),
+    }),
+  });
+}
+
+// Asks the open AMIS tab to fetch grades now. content.js answers with
+// { ok, lastError, fetchedAt } and writes them to storage.
+async function refreshGrades() {
+  const btns = document.querySelectorAll('#refreshBtn, .refresh-btn');
+  btns.forEach(b => { b.disabled = true; });
+  try {
+    const [tab] = await chrome.tabs.query({ url: 'https://amis.uplb.edu.ph/*' });
+    if (!tab) { showSyncError('no-tab'); return; }
+    showNotice($('syncNotice'), { tone: 'info', icon: 'clock', body: 'Getting your grades from AMIS.' });
+    let res;
+    try {
+      res = await chrome.tabs.sendMessage(tab.id, { type: 'FETCH_GRADES', force: true });
+    } catch (e) {
+      showSyncError('no-answer');
+      return;
+    }
+    if (res && res.lastError) { showSyncError(res.lastError); return; }
+    showSyncError(null);
+    await loadGradesData();
+  } finally {
+    btns.forEach(b => { b.disabled = false; });
+  }
+}
+
+const BACKUP_SCHEMA_VERSION = 2;
+// Import restores only these: never
+// termsAccepted (each person accepts the terms on their own device),
+// lastError (it describes this browser only) or fetchedAt (only a real AMIS
+// read sets it, so the From AMIS mark can't come from a file).
+const BACKUP_KEYS = ['gradesData', 'selectedProgram', 'selectedTracks', 'selectedSpecializations', 'excludedCourses',
+  'substitutions', 'customCourseStatus', 'removals', 'plannerPins', 'plannerPetitions', 'plannerOptions', 'theme'];
+
+function wireBackup() {
+  const importFile = $('importFile');
+  $('exportBtn').addEventListener('click', async () => {
+    const data = await chrome.storage.local.get(null);
+    delete data.amisInstructors;
+    // Top-level gradesData, selectedProgram, excludedCourses and substitutions
+    // keep the file loadable by the web app importer.
+    const backup = { source: 'elbi-gradesim', schemaVersion: BACKUP_SCHEMA_VERSION, timestamp: new Date().toISOString(), ...data };
+    const url = globalThis.URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
+    h('a', { href: url, download: `elbi-gradesim-grades-${new Date().toISOString().slice(0, 10)}.json` }).click();
+    globalThis.URL.revokeObjectURL(url);
+  });
+  $('importBtn').addEventListener('click', () => importFile.click());
+  importFile.addEventListener('change', async e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const toSave = parseBackup(await file.text());
+      await chrome.storage.local.remove('fetchedAt');
+      await chrome.storage.local.set(toSave);
+      window.location.reload();
+    } catch (err) {
+      showNotice($('dataNotice'), { tone: 'bad', icon: 'x', title: 'Nothing was imported.', body: err.message });
+    }
+  });
+}
+
+// Throws with a message the student can read. Files without schemaVersion come
+// from version 1 or the web app and use the same keys.
+function parseBackup(text) {
+  let obj;
+  try { obj = JSON.parse(text); } catch (e) { throw new Error("GradeSim can't read that file, so nothing changed. Pick the file GradeSim saved."); }
+  if (!obj || obj.source !== 'elbi-gradesim') throw new Error("That file isn't from GradeSim, so nothing changed.");
+  const v = obj.schemaVersion == null ? 1 : obj.schemaVersion;
+  if (!Number.isInteger(v) || v < 1 || v > BACKUP_SCHEMA_VERSION) {
+    throw new Error('That file comes from a newer GradeSim. Update the extension, then load it again.');
+  }
+  const toSave = {};
+  BACKUP_KEYS.forEach(k => { if (obj[k] != null) toSave[k] = obj[k]; });
+  return toSave;
+}
+
+// Two clicks: the first arms the button, the second deletes everything.
+function wireClearData() {
+  const btn = $('clearDataBtn');
+  if (!btn) return;
+  const label = btn.textContent;
+  let armed = false;
+  btn.addEventListener('click', async () => {
+    if (!armed) {
+      armed = true;
+      btn.textContent = 'Press again to delete all GradeSim data';
+      setTimeout(() => { armed = false; btn.textContent = label; }, 5000);
+      return;
+    }
+    await chrome.runtime.sendMessage({ type: 'CLEAR_DATA' });
+    window.location.reload();
+  });
+}
