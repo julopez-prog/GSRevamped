@@ -140,6 +140,74 @@ async function page(pages, tokenChange = false) {
   assert.strictEqual(posts[0][0].term, 1262);
   assert.strictEqual(posts[0][1], 'https://room-tba.uplb.tools');
 
+  // Undo/redo: a planner change pushes the previous snapshot to the undo stack,
+  // Ctrl+Z restores it, Ctrl+Y reapplies it, and typing targets are ignored.
+  const planJson = sections => JSON.stringify({
+    plans: [{ id: 'p1', termId: '1262', sections }],
+    activePlanIdByTerm: { 1262: 'p1' },
+  });
+  const planA = planJson([{ courseCode: 'CMSC 12', section: 'A', type: 'LEC' }]);
+  const planB = planJson([
+    { courseCode: 'CMSC 12', section: 'A', type: 'LEC' },
+    { courseCode: 'MATH 27', section: 'B', type: 'LEC' },
+  ]);
+  const store = new Map([['room-tba-planner', planA]]);
+  let historyAnimation, historyKeydown, reloads = 0;
+  const planCard = (courseCode, section, type) => ({
+    querySelector: selector => (selector === '.planner-offering__course' ? { textContent: courseCode } : null),
+    querySelectorAll: () => [{
+      querySelector: selector => (selector === '.planner-offering__part-type' ? { textContent: type }
+        : selector === '.planner-offering__part-section' ? { textContent: section } : null),
+    }],
+  });
+  const cardsFor = raw => {
+    try {
+      const parsed = JSON.parse(raw);
+      return (parsed?.plans?.[0]?.sections || []).map(item => planCard(item.courseCode, item.section, item.type || 'LEC'));
+    } catch { return []; }
+  };
+  const historyContext = vm.createContext({
+    document: {
+      createElement: element,
+      documentElement: { dataset: {} },
+      querySelector: selector => (selector === '[data-amis-connect]' ? { dataset: { term: '1262' } } : null),
+      querySelectorAll: selector => (selector === '.planner-offering' ? cardsFor(store.get('room-tba-planner')) : []),
+      addEventListener: (type, callback) => { if (type === 'keydown') historyKeydown = callback; },
+    },
+    localStorage: { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value) },
+    dispatchEvent: () => true,
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    StorageEvent: class { constructor(type, init) { this.type = type; this.key = init?.key; } },
+    location: { origin: 'https://room-tba.uplb.tools', reload: () => { reloads++; } },
+    requestAnimationFrame: callback => { historyAnimation = callback; },
+    setTimeout: (callback) => { callback(); return 0; },
+    setInterval() {},
+    MutationObserver: class { observe() {} },
+    chrome: { storage: { local: { get: async () => ({}), set: async () => {} }, onChanged: { addListener() {} } } },
+  });
+  vm.runInContext(source('amis-data'), historyContext);
+  vm.runInContext(source('room-tba'), historyContext);
+  await Promise.resolve();
+  historyAnimation();
+  store.set('room-tba-planner', planB);
+  historyAnimation();
+  const press = (key, extra = {}) => historyKeydown({ key, ctrlKey: true, preventDefault() {}, stopPropagation() {}, ...extra });
+  press('z', { target: { tagName: 'DIV' } });
+  assert.strictEqual(store.get('room-tba-planner'), planA, 'Ctrl+Z restores the previous planner snapshot');
+  press('y', { target: { tagName: 'DIV' } });
+  assert.strictEqual(store.get('room-tba-planner'), planB, 'Ctrl+Y reapplies the undone planner snapshot');
+  press('z', { target: { tagName: 'INPUT' } });
+  assert.strictEqual(store.get('room-tba-planner'), planB, 'Ctrl+Z is ignored while typing in a field');
+  assert.strictEqual(reloads, 0, 'a repainted planner is not reloaded after undo/redo');
+
+  const roomSource = source('room-tba');
+  assert(roomSource.includes("'Undo (Ctrl + Z)'"), 'the toolbar shows an Undo (Ctrl + Z) button');
+  assert(roomSource.includes("'Redo (Ctrl + Y)'"), 'the toolbar shows a Redo (Ctrl + Y) button');
+  assert(/history\.undo\.push/.test(roomSource) && /history\.redo\.length = 0/.test(roomSource), 'a planner change pushes undo history and clears redo');
+  assert(/from\.pop\(\)/.test(roomSource) && /to\.push\(current\)/.test(roomSource), 'undo and redo swap snapshots between the two stacks');
+  assert(/function isTypingTarget\(/.test(roomSource), 'shortcuts are ignored while typing in a field');
+  assert(/function recordPlannerChange\(/.test(roomSource), 'planner changes are recorded as history');
+
   let backupBlob;
   const buttons = {};
   const backupContext = vm.createContext({
@@ -164,17 +232,18 @@ async function page(pages, tokenChange = false) {
   assert(/enableBookmarkedRemove/.test(applyAutomation), 'disabled Remove controls are handled for bookmarked rows');
   assert(/const maxRemovals = 100/.test(applyAutomation), 'removal processing has a finite retry bound');
   assert(/const ADD_PHASE_ENABLED = true/.test(applyAutomation), 'the verified indexed Add phase is enabled after removal');
-  assert(/while \(i < plannerCourses\.length\)/.test(applyAutomation), 'course addition advances through the planner list by index');
+  assert(/while \(addStack\.length\)/.test(applyAutomation), 'course addition drains a LIFO addStack');
+  assert(/const topCourse = addStack\[addStack\.length - 1\]/.test(applyAutomation), 'the top of addStack is processed first');
+  assert(/await popTop\(\)/.test(applyAutomation), 'a course is popped only after it is Bookmarked');
+  assert(/function retryTopAdd\(/.test(applyAutomation), 'an unconfirmed Add is retried through the ladder');
   assert(/function activateAddControl\(/.test(applyAutomation), 'Add controls are activated through a fallback ladder');
   assert(/function fireAddRequest\(/.test(applyAutomation), 'Add is clicked without blocking on the response');
-  assert(/function burstAddCourses\(/.test(applyAutomation), 'one broad search fires the planned Adds together');
+  assert(/function addCandidates\(/.test(applyAutomation) === false, 'the broad-search candidate scan is gone');
   assert(/function burstRemoveCourses\(/.test(applyAutomation), 'existing courses are removed in one burst');
   assert(/function removalWorkload\(/.test(applyAutomation), 'removal polling uses a cheap counter');
   assert(/function waitForEnlistmentClear\(/.test(applyAutomation), 'removal waits for the table to clear');
   assert(/if \(removalWorkload\(\) > 0\) return false/.test(applyAutomation), 'emptiness still rejects a live Remove');
   assert(/AMIS Active Enlistment is not blank yet/.test(applyAutomation), 'addition still refuses to start on a non-blank enlistment');
-  assert(/function addCandidates\(/.test(applyAutomation), 'result rows are scanned once and matched per course');
-  assert(/BURST_ADD_ENABLED = true/.test(applyAutomation), 'the broad-search Add path is enabled');
   for (const rung of ['prototype-click', 'pointer-sequence', 'enter-key', 'space-key', 'form-submit']) {
     assert(applyAutomation.includes(`['${rung}'`), `the Add ladder keeps the ${rung} fallback`);
   }

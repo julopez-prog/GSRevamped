@@ -12,9 +12,191 @@
   const disabledHostControls = new Map();
   let scheduled = false;
   let posted = 0;
+  const PLAN_KEY = 'room-tba-planner';
+  const HISTORY_KEY = 'amisPlannerHistory';
+  const HISTORY_LIMIT = 50;
+  const history = { undo: [], redo: [], last: null, ready: false };
+  let historySaved = false;
   const usable = () => cache && Date.now() - cache.fetchedAt < data.maxAge;
 
   const normalizeText = value => String(value || '').trim().replace(/\s+/g, ' ').toUpperCase();
+
+  // ---- Planner undo/redo -------------------------------------------------
+  // The planner keeps its schedule in localStorage, so a snapshot of that value
+  // is a complete "schedule state". undoStack holds earlier states, redoStack
+  // holds states the user stepped back from.
+  const readPlan = () => {
+    try { return globalThis.localStorage?.getItem?.(PLAN_KEY) ?? null; } catch { return null; }
+  };
+
+  function activeTermKey() {
+    const slot = document.querySelector('[data-amis-connect]');
+    return String(slot?.dataset?.term || globalThis.localStorage?.getItem?.('active-term-id') || '');
+  }
+
+  // Course|Section|Type pairs of the active plan, used to check that the page
+  // re-rendered after a restore.
+  function planSignature(raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || !Array.isArray(parsed.plans)) return '';
+      const termKey = activeTermKey();
+      const activeId = termKey && parsed.activePlanIdByTerm?.[termKey];
+      const plan = parsed.plans.find(item => item && item.id === activeId)
+        || parsed.plans.find(item => termKey && String(item?.termId) === termKey)
+        || parsed.plans[0];
+      return [...new Set((plan?.sections || [])
+        .filter(section => section && !section.stale)
+        .map(section => `${normalizeText(section.courseCode)}|${normalizeText(section.section)}|${normalizeText(section.type || 'LEC')}`))]
+        .sort().join(';');
+    } catch { return ''; }
+  }
+
+  function domSignature() {
+    const parts = [];
+    for (const slot of document.querySelectorAll?.('[data-amis-instructor]') || []) {
+      if (slot?.dataset) parts.push(`${normalizeText(slot.dataset.course)}|${normalizeText(slot.dataset.section)}|${normalizeText(slot.dataset.type || 'LEC')}`);
+    }
+    for (const card of document.querySelectorAll?.('.planner-offering') || []) {
+      const courseCode = normalizeText(card.querySelector?.('.planner-offering__course')?.textContent);
+      for (const part of card.querySelectorAll?.('.planner-offering__part') || []) {
+        const type = normalizeText(part.querySelector?.('.planner-offering__part-type')?.textContent || 'LEC');
+        const section = normalizeText(part.querySelector?.('.planner-offering__part-section')?.textContent);
+        if (courseCode && section) parts.push(`${courseCode}|${section}|${type}`);
+      }
+    }
+    return [...new Set(parts)].sort().join(';');
+  }
+
+  function saveHistory() {
+    if (historySaved) return;
+    historySaved = true;
+    Promise.resolve().then(() => {
+      historySaved = false;
+      chrome.storage.local.set?.({
+        [HISTORY_KEY]: { undo: history.undo.slice(-HISTORY_LIMIT), redo: history.redo.slice(-HISTORY_LIMIT), last: history.last },
+      });
+    });
+  }
+
+  // Called after every render: a changed plan means the user moved a subject.
+  function recordPlannerChange() {
+    const current = readPlan();
+    if (!history.ready) {
+      history.ready = true;
+      history.last = current;
+      saveHistory();
+      syncHistoryButtons();
+      return;
+    }
+    if (current === history.last) return;
+    if (history.last !== null) {
+      history.undo.push(history.last);
+      if (history.undo.length > HISTORY_LIMIT) history.undo.shift();
+    }
+    history.redo.length = 0;
+    history.last = current;
+    saveHistory();
+    syncHistoryButtons();
+  }
+
+  function syncHistoryButtons() {
+    const locked = Boolean(applyState?.active);
+    for (const view of connectViews) {
+      if (!view.undoButton) continue;
+      view.undoButton.disabled = locked || history.undo.length === 0;
+      view.redoButton.disabled = locked || history.redo.length === 0;
+      view.undoButton.setAttribute('aria-disabled', view.undoButton.disabled ? 'true' : 'false');
+      view.redoButton.setAttribute('aria-disabled', view.redoButton.disabled ? 'true' : 'false');
+    }
+  }
+
+  // Write a snapshot back, let the planner repaint, and reload only if it did not.
+  async function restorePlan(raw) {
+    if (raw === null) return false;
+    const expected = planSignature(raw);
+    const previous = readPlan();
+    try { globalThis.localStorage?.setItem?.(PLAN_KEY, raw); } catch { return false; }
+    try {
+      globalThis.dispatchEvent?.(new StorageEvent('storage', { key: PLAN_KEY, oldValue: previous, newValue: raw }));
+    } catch { /* StorageEvent with storageArea is not constructible everywhere. */ }
+    try {
+      globalThis.dispatchEvent?.(new CustomEvent('roomtba:planner-restore', { detail: { raw } }));
+    } catch { /* Optional integration hook. */ }
+    history.last = raw;
+    saveHistory();
+    schedule();
+    const rendered = await new Promise(resolve => {
+      const started = Date.now();
+      const check = () => {
+        if (expected !== '' && domSignature() === expected) return resolve(true);
+        if (Date.now() - started > 400) return resolve(false);
+        setTimeout(check, 40);
+      };
+      check();
+    });
+    if (!rendered) {
+      // The planner ignored the write: reload so the restored snapshot renders.
+      try { globalThis.localStorage?.setItem?.(PLAN_KEY, raw); } catch { /* The reload below reads what it can. */ }
+      globalThis.location?.reload?.();
+    }
+    return true;
+  }
+
+  function stepHistory(direction) {
+    if (applyState?.active) return false;
+    const from = direction === 'undo' ? history.undo : history.redo;
+    const to = direction === 'undo' ? history.redo : history.undo;
+    if (!from.length) return false;
+    const current = readPlan();
+    const next = from.pop();
+    if (current !== null) {
+      to.push(current);
+      if (to.length > HISTORY_LIMIT) to.shift();
+    }
+    restorePlan(next);
+    syncHistoryButtons();
+    return true;
+  }
+
+  const undoPlanner = () => stepHistory('undo');
+  const redoPlanner = () => stepHistory('redo');
+
+  function isTypingTarget(target) {
+    if (!target || typeof target !== 'object') return false;
+    const tag = String(target.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (target.isContentEditable) return true;
+    const editable = target.closest?.('input,textarea,select,[contenteditable=""],[contenteditable="true"]');
+    return Boolean(editable);
+  }
+
+  document.addEventListener?.('keydown', event => {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+    if (isTypingTarget(event.target)) return;
+    const key = String(event.key || '').toLowerCase();
+    if (key === 'z' && !event.shiftKey) {
+      if (undoPlanner()) { event.preventDefault?.(); event.stopPropagation?.(); }
+    } else if (key === 'y' || (key === 'z' && event.shiftKey)) {
+      if (redoPlanner()) { event.preventDefault?.(); event.stopPropagation?.(); }
+    }
+  }, true);
+
+  try {
+    const loaded = chrome.storage.local.get?.(HISTORY_KEY);
+    if (loaded?.then) {
+      loaded.then(value => {
+        const saved = value?.[HISTORY_KEY];
+        if (!saved) return;
+        history.undo = Array.isArray(saved.undo) ? saved.undo.slice(-HISTORY_LIMIT) : [];
+        history.redo = Array.isArray(saved.redo) ? saved.redo.slice(-HISTORY_LIMIT) : [];
+        history.last = typeof saved.last === 'string' ? saved.last : null;
+        history.ready = Boolean(saved.last);
+        syncHistoryButtons();
+      }).catch(() => { /* History is optional. */ });
+    }
+  } catch { /* History is optional. */ }
+
 
   function groupPlannedSections(rawSections) {
     const byCourse = new Map();
@@ -282,6 +464,7 @@
       if (view.applyNotice.textContent !== noticeText) view.applyNotice.textContent = noticeText;
       view.applyNotice.hidden = !noticeText;
     }
+    syncHistoryButtons();
   }
 
   function render() {
@@ -303,7 +486,7 @@
       const root = slot.attachShadow({ mode: 'closed' }); roots.set(slot, root);
 
       const style = document.createElement('style');
-      style.textContent = `:host{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;width:100%;box-sizing:border-box}.bar-left,.bar-right{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px}.bar-right{margin-left:auto}.refresh-btn{font:inherit;color:inherit;background:transparent;border:1px solid currentColor;border-radius:6px;padding:6px 10px;cursor:pointer}.refresh-btn:disabled{opacity:.55;cursor:not-allowed}.apply-btn{font:inherit;font-size:15px;font-weight:750;color:#fff;background:linear-gradient(135deg,#991b1b,#7b1113);border:1px solid #5c0c0e;border-radius:8px;padding:10px 20px;min-height:42px;cursor:pointer;box-shadow:0 3px 8px rgba(92,12,14,.32)}.apply-btn:hover:not(:disabled){background:#991b1b;box-shadow:0 4px 10px rgba(92,12,14,.38)}.apply-btn:active:not(:disabled){background:#5c0c0e}.apply-btn:disabled{opacity:.55;cursor:not-allowed;box-shadow:none}.refresh-btn:focus-visible,.apply-btn:focus-visible,.modal-btn:focus-visible{outline:3px solid #bd8618;outline-offset:2px}.apply-notice{font-size:12px;font-weight:600;color:#166534;background:#dcfce7;border:1px solid #86efac;border-radius:6px;padding:4px 10px}.modal-backdrop{position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px}.modal-card{max-width:440px;width:100%;background:#fff;color:#292524;border:1px solid #d6d3d1;border-radius:10px;padding:20px;box-shadow:0 12px 32px rgba(0,0,0,.3)}.modal-title{margin:0 0 8px;font-size:16px;font-weight:700;color:#7b1113}.modal-body{margin:0 0 16px;font-size:13px;line-height:1.5;color:#44403c}.modal-actions{display:flex;justify-content:flex-end;gap:8px}.modal-btn{font:inherit;font-weight:600;border-radius:6px;padding:7px 14px;cursor:pointer}.modal-btn--cancel{background:#fff;color:#292524;border:1px solid #d6d3d1}.modal-btn--confirm{background:#7b1113;color:#fff;border:1px solid #5c0c0e}.lock-overlay{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:24px;background-color:rgba(123,17,19,.28);background-image:linear-gradient(to right,rgba(220,38,38,.5) 1px,transparent 1px),linear-gradient(to bottom,rgba(220,38,38,.5) 1px,transparent 1px);background-size:24px 24px;cursor:wait;user-select:none;pointer-events:all}.lock-message{max-width:520px;padding:20px 28px;border:2px solid #dc2626;border-radius:10px;background:#7b1113;color:#fff;font-size:16px;font-weight:700;line-height:1.5;text-align:center;box-shadow:0 10px 30px rgba(0,0,0,.45)}[hidden]{display:none!important}`;
+      style.textContent = `:host{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;width:100%;box-sizing:border-box}.bar-left,.bar-right{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px}.bar-right{margin-left:auto}.refresh-btn{font:inherit;color:inherit;background:transparent;border:1px solid currentColor;border-radius:6px;padding:6px 10px;cursor:pointer}.refresh-btn:disabled{opacity:.55;cursor:not-allowed}.apply-btn{font:inherit;font-size:15px;font-weight:750;color:#fff;background:linear-gradient(135deg,#991b1b,#7b1113);border:1px solid #5c0c0e;border-radius:8px;padding:10px 20px;min-height:42px;cursor:pointer;box-shadow:0 3px 8px rgba(92,12,14,.32)}.apply-btn:hover:not(:disabled){background:#991b1b;box-shadow:0 4px 10px rgba(92,12,14,.38)}.apply-btn:active:not(:disabled){background:#5c0c0e}.apply-btn:disabled{opacity:.55;cursor:not-allowed;box-shadow:none}.refresh-btn:focus-visible,.apply-btn:focus-visible,.modal-btn:focus-visible{outline:3px solid #bd8618;outline-offset:2px}.history-btn{font:inherit;font-size:12px;font-weight:650;color:#44403c;background:#fff;border:1px solid #d6d3d1;border-radius:6px;padding:6px 10px;cursor:pointer;white-space:nowrap}.history-btn:hover:not(:disabled){background:#f5f5f4;border-color:#a8a29e}.history-btn:disabled{opacity:.45;cursor:not-allowed}.history-btn:focus-visible{outline:3px solid #bd8618;outline-offset:2px}.apply-notice{font-size:12px;font-weight:600;color:#166534;background:#dcfce7;border:1px solid #86efac;border-radius:6px;padding:4px 10px}.modal-backdrop{position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px}.modal-card{max-width:440px;width:100%;background:#fff;color:#292524;border:1px solid #d6d3d1;border-radius:10px;padding:20px;box-shadow:0 12px 32px rgba(0,0,0,.3)}.modal-title{margin:0 0 8px;font-size:16px;font-weight:700;color:#7b1113}.modal-body{margin:0 0 16px;font-size:13px;line-height:1.5;color:#44403c}.modal-actions{display:flex;justify-content:flex-end;gap:8px}.modal-btn{font:inherit;font-weight:600;border-radius:6px;padding:7px 14px;cursor:pointer}.modal-btn--cancel{background:#fff;color:#292524;border:1px solid #d6d3d1}.modal-btn--confirm{background:#7b1113;color:#fff;border:1px solid #5c0c0e}.lock-overlay{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:24px;background-color:rgba(123,17,19,.28);background-image:linear-gradient(to right,rgba(220,38,38,.5) 1px,transparent 1px),linear-gradient(to bottom,rgba(220,38,38,.5) 1px,transparent 1px);background-size:24px 24px;cursor:wait;user-select:none;pointer-events:all}.lock-message{max-width:520px;padding:20px 28px;border:2px solid #dc2626;border-radius:10px;background:#7b1113;color:#fff;font-size:16px;font-weight:700;line-height:1.5;text-align:center;box-shadow:0 10px 30px rgba(0,0,0,.45)}[hidden]{display:none!important}`;
 
       const leftGroup = document.createElement('div');
       leftGroup.className = 'bar-left';
@@ -319,6 +502,23 @@
 
       const rightGroup = document.createElement('div');
       rightGroup.className = 'bar-right';
+
+      const undoButton = document.createElement('button');
+      undoButton.type = 'button';
+      undoButton.className = 'history-btn';
+      undoButton.setAttribute('data-action', 'planner-undo');
+      undoButton.textContent = 'Undo (Ctrl + Z)';
+      undoButton.title = 'Undo the last planner change';
+      undoButton.disabled = true;
+
+      const redoButton = document.createElement('button');
+      redoButton.type = 'button';
+      redoButton.className = 'history-btn';
+      redoButton.setAttribute('data-action', 'planner-redo');
+      redoButton.textContent = 'Redo (Ctrl + Y)';
+      redoButton.title = 'Redo the last undone planner change';
+      redoButton.disabled = true;
+
       const applyNoticeEl = document.createElement('span');
       applyNoticeEl.className = 'apply-notice';
       applyNoticeEl.setAttribute('role', 'status');
@@ -330,7 +530,7 @@
       applyButton.className = 'apply-btn';
       applyButton.setAttribute('data-action', 'apply-to-amis');
       applyButton.textContent = 'Apply to AMIS';
-      rightGroup.append(applyNoticeEl, applyButton);
+      rightGroup.append(undoButton, redoButton, applyNoticeEl, applyButton);
 
       const confirmModal = document.createElement('div');
       confirmModal.className = 'modal-backdrop';
@@ -416,6 +616,8 @@
         status,
         applyButton,
         applyNotice: applyNoticeEl,
+        undoButton,
+        redoButton,
         confirmModal,
         warningModal,
         warningBody,
@@ -427,6 +629,10 @@
         confirmedCourses: null,
       };
       connectViews.add(view);
+
+      undoButton.addEventListener('click', () => { undoPlanner(); });
+      redoButton.addEventListener('click', () => { redoPlanner(); });
+      syncHistoryButtons();
 
       button.addEventListener('click', async () => {
         if (applyState?.active) return;
@@ -442,8 +648,7 @@
         }
       });
 
-      applyButton.addEventListener('click', () => {
-        if (applyState?.active) return;
+      applyButton.addEventListener('click', () => {        if (applyState?.active) return;
         const courses = extractPlannedCourses(slot.dataset?.term);
         if (!courses.length) {
           warningBody.textContent = 'Add at least one scheduled course to your plan before applying it to AMIS.';
@@ -549,6 +754,7 @@
       window.postMessage({ type: 'ROOM_TBA_LIVE_CLASSES', term: Number(cache.term), classes: cache.classes }, location.origin);
     }
     document.documentElement.dataset.gradesimConnected = 'true';
+    recordPlannerChange();
   }
   const schedule = () => {
     if (scheduled) return;

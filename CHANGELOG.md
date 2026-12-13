@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.8.0 (2026-12-13)
+
+- Rebuild the Add phase as a LIFO `addStack`: the top course is searched, its green Add is clicked immediately, and it is popped only once Active Enlistment reports it as Bookmarked.
+- Prefetch the next top-of-stack search while the current Add is confirmed, so adding runs at removal speed with no fixed sleeps.
+- Add planner Undo (`Ctrl + Z`) and Redo (`Ctrl + Y`) buttons to the Class Planner toolbar, backed by undo/redo snapshot stacks that survive a reload.
+- Record every planner move, section swap, addition and removal as a history step; ignore the shortcuts while typing and disable each button when its stack is empty.
+- Keep the working removal loop, the blank-enlistment gate, the Add-only rule and the planner-internal conflict check unchanged.
+
 ## 2.7.1 (2026-12-13)
 
 - Remove the startup lag: the enrollment readiness check no longer serializes the whole page body, and the enrollment-section probe checks the id before the full text scan.

@@ -524,34 +524,37 @@ if (!found && sectionInput && specificSection) {
 - **Pros:** recovers from planner/AMIS section-format differences.
 - **Edge cases:** the row matcher still refuses a different section, so nothing wrong is added.
 
-### 6.8 Broad-search burst: one request for the whole plan
+### 6.8 LIFO `addStack`: pop a course only once it is Bookmarked
 
-- **How it works:** clear Course Code and Section, apply the filter once, and read the result
-  table in a single pass. When two or more planned courses are listed, every matching Add is
-  fired back to back and then confirmed together.
-- **Used by:** `burstAddCourses()`, `addCandidates()`, `fireAddRequest()`.
+- **How it works:** every planned course is pushed onto `addStack`. The top item is searched,
+  its green **Add** is clicked immediately, and it is popped only when `#active-enlistment`
+  reports **Bookmarked**. The search for the next top item already runs while the current Add
+  is being confirmed, so there are no fixed sleeps between courses.
+- **Used by:** `addPlannedCourses()`, `retryTopAdd()`, `fireAddRequest()`.
 - **Code**
 
 ```js
-setFieldValue(courseInput, '');
-if (sectionInput) setFieldValue(sectionInput, sectionInput.tagName === 'SELECT' ? '--' : '');
-activateFilter(apply);
+while (addStack.length) {
+  const topCourse = addStack[addStack.length - 1];       // peek the top
+  if (enlistmentHasBookmarkedCourse(topCourse)) { await popTop(); continue; }
 
-const candidates = addCandidates();                 // one pass over the result rows
-const found = courses.filter(course => candidates.some(item => addRowMatchScore(item.row, course) >= 0));
-for (const course of found) {
-  if (enlistmentHasCourse(course)) continue;        // never add twice
-  if (!fireAddRequest(addResultFor(course).add, course)) continue;
-  await pause(20);                                  // let the click reach the framework
+  const result = await filterCourseRows(topCourse);       // Course Code + Section + Apply Filter
+  if (result?.add) fireAddRequest(result.add, topCourse); // click, do not wait
+  prefetchNext();                                         // search the next top item now
+
+  if (!(await waitForAction(() => enlistmentHasBookmarkedCourse(topCourse), 'add', BOOKMARK_WINDOW))) {
+    if (!(await retryTopAdd(topCourse, label))) throw new Error(...);
+  }
+  await popTop();                                         // pop only after Bookmarked
 }
 ```
 
-- **Pros:** turns N search requests into one, and the Adds overlap AMIS processing, so a whole
-  schedule clears in about one round trip plus the confirmation poll.
-- **Edge cases:** if the broad list does not show at least two planned courses (paginated table,
-  a filter that requires a course code), the burst returns nothing and the per-course loop runs
-  exactly as before. Rows already in Active Enlistment are skipped, so a resumed run cannot
-  duplicate a section.
+- **Pros:** matches the removal speed — one search request in flight per course, the
+  confirmation is a 25 ms micro-poll on the enlistment table, and the next search is prefetched
+  during that poll. No `pause()` guards the loop.
+- **Edge cases:** a course already Bookmarked is popped without a request; a course present but
+  not yet Bookmarked is waited on instead of being added twice; an unconfirmed click falls back
+  to the full activation ladder once, then releases the overlay with a concrete error.
 
 ### 6.9 Burst removal
 
@@ -565,14 +568,49 @@ for (const course of found) {
 for (const { row, control } of enlistmentRows().map(row => ({ row, control: findRowButton(row, 'REMOVE') }))) {
   if (isDisabledControl(control) && !enableBookmarkedRemove(control, row)) continue;
   control.click();
-  await pause(20);
 }
-await waitForAction(() => enlistmentIsEmpty(), 'remove', 2500);
+await waitForEnlistmentClear(2000);
 ```
 
 - **Pros:** an existing schedule clears in one round trip instead of one per row.
 - **Edge cases:** never bypasses the blank gate — `runApplySchedule()` still refuses to add
-  until `enlistmentIsEmpty()` passes.
+  until `enlistmentIsEmpty()` passes, and a row already pressed is never pressed again.
+
+### 6.10 Planner undo/redo history
+
+- **How it works:** the Class Planner stores its schedule in `localStorage['room-tba-planner']`,
+  so one snapshot of that value is a complete schedule state. Every render compares the stored
+  value with the last snapshot: a difference pushes the previous state onto `undoStack` and
+  clears `redoStack`. Undo pops `undoStack`, pushes the current state onto `redoStack`, and
+  restores the snapshot; redo does the reverse.
+- **Used by:** `room-tba.js` — `recordPlannerChange()`, `stepHistory()`, `restorePlan()`.
+- **Code**
+
+```js
+function recordPlannerChange() {
+  const current = readPlan();
+  if (current === history.last) return;
+  history.undo.push(history.last);
+  history.redo.length = 0;
+  history.last = current;
+}
+
+function stepHistory(direction) {
+  const from = direction === 'undo' ? history.undo : history.redo;
+  const to = direction === 'undo' ? history.redo : history.undo;
+  const current = readPlan();
+  const next = from.pop();
+  if (current !== null) to.push(current);
+  restorePlan(next);
+}
+```
+
+- **Pros:** covers moves, section swaps, additions and removals with one mechanism, needs no
+  cooperation from the planner app, and survives a page reload because the stacks are saved in
+  `chrome.storage.local`.
+- **Edge cases:** shortcuts are ignored while typing in an input; the buttons disable when their
+  stack is empty or while an apply run is locked; if the planner does not repaint from the
+  restored snapshot within 400 ms the page reloads so the restored schedule renders.
 
 ---
 
@@ -580,10 +618,11 @@ await waitForAction(() => enlistmentIsEmpty(), 'remove', 2500);
 
 | Step | Primary | Fallback 1 | Fallback 2 | Final |
 | --- | --- | --- | --- | --- |
-| Bulk add | broad-search burst | per-course search + immediate click | full activation ladder on retry | concrete error after release |
+| Bulk add | LIFO `addStack`, click + micro-poll | prefetched next search | full activation ladder on retry | concrete error after release |
 | Bulk removal | one-pass Remove burst | second/third burst round | verified sequential loop | disabled-row refusal |
+| Planner history | snapshot on change | Ctrl+Z / Ctrl+Y | toolbar buttons | reload when the grid ignores the write |
 | Field fill | prototype setter + `input` | `setRangeText` | attribute/label rediscovery | positional pairing |
 | Apply Filter | `.click()` | Enter / Space | `form.requestSubmit()` | — |
 | Add discovery | green Add selector | label scan | row climb + score | section-filter retry |
 | Add activation | `.click()` | prototype `click.call` | pointer sequence | Enter, Space, form submit |
-| Verification | Bookmarked poll | union section match | second wait when the row exists | one re-search retry, then release UI |
+| Verification | Bookmarked poll | union section match | second wait when the row exists | one ladder retry, then release UI |

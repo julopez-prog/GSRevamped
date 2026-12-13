@@ -11,11 +11,9 @@
   const REMOVAL_PAUSED_MESSAGE = 'Existing AMIS courses removed. Course addition is paused while removal is being tested.';
   const ADD_PHASE_ENABLED = true;
   const REMOVE_STEP_DELAY = 20;
-  const ADD_STEP_DELAY = 40;
   const BOOKMARK_WINDOW = 4000;
   const FAST_POLL = 25;
   const SEARCH_RETRY_WINDOW = 2200;
-  const BURST_ADD_ENABLED = true;
   const LAST_TAB_KEY = 'amisPlannerTab';
   const BASE = 'https://api-amis.uplb.edu.ph/api';
   const data = globalThis.GradeSimAmis;
@@ -1060,22 +1058,6 @@
   // The label and XPath discovery passes are expensive on a big page, so a
   // lookup is reused for a moment while the result table settles.
   let addLookupCache = { key: '', at: 0, value: null };
-  // One pass over the result rows, then every course can be matched against the
-  // snapshot. Keeps a large broad-search table from being scanned per course.
-  function addCandidates() {
-    const candidates = [];
-    const seen = new Set();
-    for (const discover of [observedAddControls, labelledAddControls, textAddControls]) {
-      for (const add of discover()) {
-        const row = rowCandidateFor(add);
-        if (!row || seen.has(row)) continue;
-        seen.add(row);
-        candidates.push({ add, row });
-      }
-      if (candidates.length) break;
-    }
-    return candidates;
-  }
 
   function addResultFor(course) {
     const key = `${course.courseCode}|${plannedSections(course).join(',')}`;
@@ -1351,188 +1333,130 @@
     return targets.length > 0 && targets.every(section => containsWholeSection(text, section));
   }
 
-  // One broad search can list every planned class at once. When it does, the
-  // Adds fire back to back instead of paying for one search request per course.
-  async function burstAddCourses(courses) {
-    if (!BURST_ADD_ENABLED || courses.length < 2) return [];
-    await ensureSearchPanelOpen();
-    const apply = applyFilterControl();
-    const { courseInput, sectionInput } = searchInputs();
-    if (!apply || !courseInput) return [];
-    setFieldValue(courseInput, '');
-    if (sectionInput) setFieldValue(sectionInput, sectionInput.tagName === 'SELECT' ? '--' : '');
-    activateFilter(apply);
-    const started = Date.now();
-    let found = [];
-    while (Date.now() - started < 3000) {
-      const candidates = addCandidates();
-      found = courses.filter(course =>
-        candidates.some(item => addRowMatchScore(item.row, course) >= 0));
-      if (found.length >= 2) break;
-      if (noSearchResults()) break;
-      await pause(FAST_POLL);
-    }
-    if (found.length < 2) return [];
-    try { console.info(`[GradeSim] Broad search listed ${found.length}/${courses.length} planned courses.`); } catch { /* Logging is optional. */ }
-    const fired = [];
-    for (const course of found) {
-      if (enlistmentHasCourse(course)) continue; // already in the stack, never add twice
-      const result = addResultFor(course);
-      if (!result?.add) continue;
-      if (isDisabledControl(result.add) && !enableMatchedAdd(result.add, result.row, course)) continue;
-      if (!fireAddRequest(result.add, course)) continue;
-      fired.push(course);
-      await pause(20);
-      if (actionConfirmationDialogs('add').length) await acceptAmisConfirmation('add');
-    }
-    return fired;
-  }
-
+  // LIFO add stack: the top course is searched, its green Add is fired, and it
+  // is popped only once Active Enlistment reports it as Bookmarked. The search
+  // for the next top item runs while the current Add is being confirmed, so a
+  // whole plan costs about one AMIS round trip per course with no fixed waits.
   async function addPlannedCourses(state) {
     const plannerCourses = normalizePlannedCourses(state.courses);
-    const queue = Array.isArray(state.pendingCourses)
+    const addStack = Array.isArray(state.pendingCourses) && state.pendingCourses.length
       ? state.pendingCourses.map(item => normalizePlannedCourses([item])[0]).filter(Boolean)
       : plannerCourses.slice();
-    state.pendingCourses = queue;
-    const savedIndex = Number(state.addIndex);
-    let i = Number.isSafeInteger(savedIndex) ? savedIndex : plannerCourses.length - queue.length;
-    i = Math.max(0, Math.min(i, plannerCourses.length));
 
-    // On resume, rewind to the first unconfirmed course so nothing is skipped.
-    const rewindTo = plannerCourses.findIndex((course, index) =>
-      index < i && !enlistmentHasBookmarkedCourse(course));
-    if (rewindTo >= 0) {
-      i = rewindTo;
-      queue.length = 0;
-      queue.push(...plannerCourses.slice(i));
-      state.pendingCourses = queue;
-      state.addIndex = i;
+    // Drop anything this device already confirmed so a resume never re-adds it.
+    for (let index = addStack.length - 1; index >= 0; index--) {
+      if (enlistmentHasBookmarkedCourse(addStack[index])) addStack.splice(index, 1);
     }
+    state.pendingCourses = addStack;
+    await setApplyState({ ...state, status: 'adding', pendingCourses: addStack.slice(), updatedAt: Date.now() });
 
-    const advance = async () => {
-      queue.shift();
-      i++;
-      state.pendingCourses = queue;
-      state.addIndex = i;
+    const popTop = async () => {
+      addStack.pop();
+      state.pendingCourses = addStack;
       state.completedAdditions = (state.completedAdditions || 0) + 1;
-      await setApplyState({ ...state, status: 'adding', pendingCourses: queue.slice(), updatedAt: Date.now() });
-      await pause(ADD_STEP_DELAY);
+      await setApplyState({
+        ...state,
+        status: 'adding',
+        pendingCourses: addStack.slice(),
+        addIndex: (Number(state.addIndex) || 0) + 1,
+        updatedAt: Date.now(),
+      });
     };
 
-    // The previous Add is confirmed while the next course is being searched.
-    let awaiting = null;
-    const settle = async () => {
-      if (!awaiting) return true;
-      const pending = awaiting;
-      if (await waitForAction(() => enlistmentHasBookmarkedCourse(pending.course), 'add', BOOKMARK_WINDOW)) {
-        awaiting = null;
-        return true;
-      }
-      // The row is in the stack but AMIS is slow to mark it Bookmarked: wait
-      // once more rather than firing a second Add for the same section.
-      if (enlistmentCourseState(pending.course).allPresent) {
-        if (await waitForAction(() => enlistmentHasBookmarkedCourse(pending.course), 'add', BOOKMARK_WINDOW)) {
-          awaiting = null;
-          return true;
-        }
-        return false;
-      }
-      // The fast click never landed. Retry once through the full ladder.
-      try {
-        await filterCourseRows(pending.course);
-        const retry = addResultFor(pending.course);
-        if (!retry?.add) return false;
-        if (isDisabledControl(retry.add) && !enableMatchedAdd(retry.add, retry.row, pending.course)) return false;
-        if (!(await triggerAddRequest(retry.add, pending.course))) return false;
-        if (!(await waitForAction(() => enlistmentHasBookmarkedCourse(pending.course), 'add', BOOKMARK_WINDOW))) return false;
-        awaiting = null;
-        return true;
-      } catch {
-        return false;
-      }
+    // Search the next top item while the current Add is still being confirmed.
+    let prefetch = null;
+    const prefetchNext = () => {
+      const next = addStack[addStack.length - 2];
+      if (!next || prefetch?.course === next) return;
+      prefetch = { course: next, result: filterCourseRows(next).catch(() => null) };
     };
 
-    // Fast path: when one broad search lists the classes, fire the Adds together.
-    if (!state.burstAddDone) {
-      try {
-        const bursted = await burstAddCourses(queue.slice());
-        if (bursted.length) {
-          await waitForAction(() => bursted.every(course => enlistmentHasBookmarkedCourse(course)),
-            'add', BOOKMARK_WINDOW);
-        }
-      } catch { /* The per-course loop below is the fallback. */ }
-      state.burstAddDone = true;
-      await setApplyState({ ...state, status: 'adding', updatedAt: Date.now() });
-    }
-
-    while (i < plannerCourses.length) {
-      const course = queue[0] || plannerCourses[i];
-      if (!course) throw new Error(`Planner course queue is missing item ${i + 1}.`);
-      const label = `${course.courseCode} ${course.sections.join(' / ')}`.trim();
+    while (addStack.length) {
+      const topCourse = addStack[addStack.length - 1];
+      const label = `${topCourse.courseCode} ${topCourse.sections.join(' / ')}`.trim();
       const started = Date.now();
 
-      // Bookmarked already: move on to the next unvisited subject.
-      const current = enlistmentCourseState(course);
+      // 1. Already Bookmarked: pop and move straight to the next item.
+      const current = enlistmentCourseState(topCourse);
       if (!current.missing.length && (current.targets.length > 0 || current.rows.length > 0)) {
-        await advance();
+        await popTop();
         continue;
       }
-
-      // Every planned section is already in the stack but not Bookmarked yet:
-      // wait, then stop rather than adding a duplicate.
+      // 2. Every section is in the stack but not Bookmarked yet: confirm, never duplicate.
       if (current.allPresent) {
-        if (await waitForAction(() => enlistmentHasBookmarkedCourse(course), 'add', BOOKMARK_WINDOW)) {
-          await advance();
+        if (await waitForAction(() => enlistmentHasBookmarkedCourse(topCourse), 'add', BOOKMARK_WINDOW)) {
+          await popTop();
           continue;
         }
         throw new Error(`${label} is present in Active Enlistment but is not Bookmarked.`);
       }
 
-      // Search for this course while the previous Add is still settling.
-      try {
-        await filterCourseRows(course);
-      } catch { /* Retried below once the previous Add is confirmed. */ }
-
-      if (!(await settle())) {
-        throw new Error(`AMIS did not confirm ${awaiting?.label || 'the previous course'} as Bookmarked before adding ${label}.`);
+      // 3. Take the prefetched search for this course, otherwise search now.
+      let result = null;
+      if (prefetch?.course === topCourse) {
+        result = await prefetch.result;
+        prefetch = null;
       }
-
-      // settle() may have searched the previous course; refresh this row.
-      let result = addResultFor(course);
       if (!result) {
-        try { result = await filterCourseRows(course); } catch { result = null; }
+        try { result = await filterCourseRows(topCourse); } catch { result = null; }
       }
-      if (enlistmentHasBookmarkedCourse(course)) {
-        await advance();
+      if (enlistmentHasBookmarkedCourse(topCourse)) {
+        await popTop();
         continue;
       }
-      if (enlistmentCourseState(course).allPresent) {
-        // A previous Add for this course is still landing: never add twice.
-        if (await waitForAction(() => enlistmentHasBookmarkedCourse(course), 'add', BOOKMARK_WINDOW)) {
-          await advance();
+      if (enlistmentCourseState(topCourse).allPresent) {
+        if (await waitForAction(() => enlistmentHasBookmarkedCourse(topCourse), 'add', BOOKMARK_WINDOW)) {
+          await popTop();
           continue;
         }
         throw new Error(`${label} is present in Active Enlistment but is not Bookmarked.`);
       }
       if (!result?.add) {
-        throw new Error(`AMIS did not expose a matching Add control for ${course.courseCode} ${course.childSection || course.lectureSection || ''}.`);
+        throw new Error(`AMIS did not expose a matching Add control for ${topCourse.courseCode} ${topCourse.childSection || topCourse.lectureSection || ''}.`);
       }
-      if (isDisabledControl(result.add) && !enableMatchedAdd(result.add, result.row, course)) {
+      if (isDisabledControl(result.add) && !enableMatchedAdd(result.add, result.row, topCourse)) {
         throw new Error(`AMIS Add control remained disabled for ${label}.`);
       }
-      // Click and move on; settle() verifies this Add while the next search runs.
-      if (!fireAddRequest(result.add, course)) {
-        if (!(await triggerAddRequest(result.add, course))) {
-          throw new Error(`AMIS did not accept the Add request for ${label}.`);
+
+      // 4. Fire the green Add, start the next search, then confirm this course.
+      if (!fireAddRequest(result.add, topCourse) && !(await triggerAddRequest(result.add, topCourse))) {
+        throw new Error(`AMIS did not accept the Add request for ${label}.`);
+      }
+      prefetchNext();
+
+      // 5. Pop only when the enlistment table reports Bookmarked.
+      if (!(await waitForAction(() => enlistmentHasBookmarkedCourse(topCourse), 'add', BOOKMARK_WINDOW))) {
+        // Let the prefetched search settle first so it cannot overwrite the
+        // retry's result table mid-click.
+        if (prefetch) {
+          await prefetch.result;
+          prefetch = null;
+        }
+        if (!(await retryTopAdd(topCourse))) {
+          throw new Error(`AMIS did not verify ${label} as Bookmarked.`);
         }
       }
-      awaiting = { course, label };
-      await advance();
-      try { console.info(`[GradeSim] ${label} requested in ${Date.now() - started} ms.`); } catch { /* Logging is optional. */ }
+      await popTop();
+      try { console.info(`[GradeSim] Added ${label} in ${Date.now() - started} ms.`); } catch { /* Logging is optional. */ }
     }
 
-    if (!(await settle())) {
-      throw new Error(`AMIS did not confirm ${awaiting?.label || 'the last course'} as Bookmarked.`);
+    if (prefetch) prefetch.result.catch(() => null);
+  }
+
+  // One full-ladder retry for a course whose fast click was not confirmed.
+  async function retryTopAdd(course) {
+    if (enlistmentCourseState(course).allPresent) {
+      return waitForAction(() => enlistmentHasBookmarkedCourse(course), 'add', BOOKMARK_WINDOW);
+    }
+    try {
+      await filterCourseRows(course);
+      const retry = addResultFor(course);
+      if (!retry?.add) return false;
+      if (isDisabledControl(retry.add) && !enableMatchedAdd(retry.add, retry.row, course)) return false;
+      if (!(await triggerAddRequest(retry.add, course))) return false;
+      return waitForAction(() => enlistmentHasBookmarkedCourse(course), 'add', BOOKMARK_WINDOW);
+    } catch {
+      return false;
     }
   }
 
