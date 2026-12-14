@@ -141,6 +141,76 @@ assert(mixedLabs.has('A') && mixedLabs.has('A-1L'), 'both the parent lab and chi
 assert.strictEqual(planner.pickFittingSection('CMSC 61', mixedLabRows, [], Math.random)
   .filter(entry => entry.type === 'LEC').length, 1, 'the parent lecture is always included');
 
+// 2b4. CPT components follow the same parent rule, including compact names
+// (ABE 52 B2C -> B) and multi-digit parents (FPPS 183 CD11C -> CD1).
+const cptRows = [
+  row('ABE 52', 'B', '9:00 AM', '10:00 AM', 'W'),
+  { ...row('ABE 52', 'B1C', '1:00 PM', '4:00 PM', 'T', 'CPT'), parent: { section: 'B', type: 'LEC', term_id: 1262 } },
+  { ...row('ABE 52', 'B2C', '1:00 PM', '4:00 PM', 'TH', 'CPT'), parent: { section: 'B', type: 'LEC', term_id: 1262 } },
+];
+const cptChoices = planner.sectionChoices(cptRows);
+assert.deepStrictEqual(plain(cptChoices.map(choice => choice.section)), ['B1C', 'B2C'],
+  'each CPT alternative is one child offering, never a standalone CPT');
+for (const choice of cptChoices) {
+  assert.deepStrictEqual(plain(choice.entries.map(entry => `${entry.section}:${entry.type}`)),
+    ['B:LEC', `${choice.section}:CPT`], 'the CPT offering always carries its lecture');
+}
+const cptPick = planner.pickFittingSection('ABE 52', cptRows, [], lcg(1));
+assert.deepStrictEqual(plain(cptPick.map(entry => entry.type)), ['LEC', 'CPT']);
+assert.strictEqual(cptPick.find(entry => entry.type === 'LEC').section, 'B');
+assert.strictEqual(cptPick.filter(entry => entry.type === 'CPT').length, 1,
+  'exactly one CPT alternative is selected with the lecture');
+assert.deepStrictEqual(plain(planner.conflicts([
+  { courseCode: 'ABE 52', section: 'B', meetings: planner.meetingsOf(cptRows[0]) },
+  { courseCode: 'ABE 52', section: 'B2C', meetings: planner.meetingsOf(cptRows[2]) },
+])), [], 'a CPT and its lecture are one unit');
+
+const multiDigitRows = [
+  row('FPPS 183', 'CD1', '8:00 AM', '9:00 AM', 'M'),
+  { ...row('FPPS 183', 'CD11C', '1:00 PM', '4:00 PM', 'T', 'CPT'), parent: { section: 'CD1', type: 'LEC', term_id: 1262 } },
+  row('FPPS 183', 'CD2', '8:00 AM', '9:00 AM', 'T'),
+  { ...row('FPPS 183', 'CD21C', '1:00 PM', '4:00 PM', 'W', 'CPT'), parent: { section: 'CD2', type: 'LEC', term_id: 1262 } },
+];
+const multiDigitChoices = planner.sectionChoices(multiDigitRows);
+assert.deepStrictEqual(plain(multiDigitChoices.map(choice => choice.section)), ['CD11C', 'CD21C']);
+assert.deepStrictEqual(plain(multiDigitChoices.map(choice => choice.entries.map(entry => entry.section))),
+  [['CD1', 'CD11C'], ['CD2', 'CD21C']],
+  'CD11C belongs to CD1, not to a non-existent CD lecture');
+
+const sameSlot = [{ days: ['M'], start: 480, end: 540 }];
+assert.strictEqual(planner.conflicts([
+  { courseCode: 'FPPS 183', section: 'CD1', meetings: sameSlot },
+  { courseCode: 'FPPS 183', section: 'CD11C', meetings: sameSlot },
+]).length, 0, 'CD11C and CD1 are one unit even at the same time');
+assert.strictEqual(planner.conflicts([
+  { courseCode: 'FPPS 183', section: 'CD11C', meetings: sameSlot },
+  { courseCode: 'FPPS 183', section: 'CD21C', meetings: sameSlot },
+]).length, 1, 'two different CPT alternatives are different units');
+assert.strictEqual(planner.conflicts([
+  { courseCode: 'STAT 135', section: 'WX', meetings: sameSlot },
+  { courseCode: 'STAT 135', section: 'WX1R', meetings: sameSlot },
+]).length, 0, 'WX1R and WX are one unit');
+
+const numericRecitRows = [
+  row('STAT 135', 'WX', '8:00 AM', '9:00 AM', 'M'),
+  { ...row('STAT 135', 'WX1R', '1:00 PM', '4:00 PM', 'T', 'RCT'), parent: { section: 'WX', type: 'LEC', term_id: 1262 } },
+];
+const numericRecitChoices = planner.sectionChoices(numericRecitRows);
+assert.deepStrictEqual(plain(numericRecitChoices.map(choice => choice.section)), ['WX1R']);
+assert.deepStrictEqual(plain(numericRecitChoices[0].entries.map(entry => entry.section)), ['WX', 'WX1R'],
+  'a numeric recit such as WX1R still carries its WX lecture');
+
+// An explicit AMIS parent link also groups a component whose name does not
+// follow any section-name pattern.
+const oddParentRows = [
+  row('X 1', 'LECX', '8:00 AM', '9:00 AM', 'M'),
+  { ...row('X 1', 'SPECIAL', '1:00 PM', '4:00 PM', 'T', 'CPT'), parent: { section: 'LECX', type: 'LEC', term_id: 1262 } },
+];
+const oddChoices = planner.sectionChoices(oddParentRows);
+assert.deepStrictEqual(plain(oddChoices.map(choice => choice.section)), ['SPECIAL']);
+assert.deepStrictEqual(plain(oddChoices[0].entries.map(entry => entry.section)), ['LECX', 'SPECIAL'],
+  'the explicit parent link supplies the lecture');
+
 // 2c. A TBA component does not reject the whole offering.
 const tbaRows = [
   row('CMSC 12', 'A', '9:00 AM', '10:00 AM', 'M'),

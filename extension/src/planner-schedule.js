@@ -127,16 +127,20 @@
       .join(', ');
   }
 
-  // A child slot ("A-1L", "AB3L", "AB1R") belongs to its lecture unit. AMIS
-  // sometimes supplies `parent`, but often only the section name carries it, so
-  // both are used. This is the planner's own grouping rule.
+  // A child slot ("A-1L", "AB3L", "AB1R", "B2C") belongs to its lecture unit.
+  // AMIS sometimes supplies `parent`, but often only the section name carries
+  // it, so both are used. The compact pattern is greedy so CD11C belongs to
+  // CD1, not to a non-existent CD lecture. CPT components use the same shape
+  // (ABE 52 B2C is the CPT child of ABE 52 B).
   const parentOfSection = value => {
     const section = normalize(value);
     const hyphenated = section.match(/^(.+)-\d+[A-Z]+$/);
     if (hyphenated?.[1]) return hyphenated[1];
-    const compactLab = section.match(/^(.+)\dL$/);
-    if (compactLab?.[1]) return compactLab[1];
+    // Recit suffix before the compact pattern: AB1R belongs to AB1 (or AB if
+    // AB1 is absent), not directly to AB. This also keeps WX1R -> WX1 -> WX.
     if (section.endsWith('R') && section.length > 1) return section.slice(0, -1);
+    const compactChild = section.match(/^(.+)\d+[A-Z]+$/);
+    if (compactChild?.[1]) return compactChild[1];
     return null;
   };
 
@@ -212,15 +216,23 @@
   function withEmbeddedParents(rows) {
     const list = Array.isArray(rows) ? rows.slice() : [];
     const ids = new Set(list.map(row => row?.id).filter(id => id != null));
+    const sectionKeys = new Set(list.map(row => {
+      const code = normalize(row.course?.course_code || row.course_code);
+      return `sec:${code}|${normalize(row.section)}|${normalize(row.type || 'LEC')}`;
+    }));
     const seen = new Set();
     for (const row of list) {
       const parent = row?.parent;
       if (!parent || !parent.section) continue;
+      // A parent from another term is not this section's lecture.
+      if (parent.term_id != null && row?.term_id != null
+        && String(parent.term_id) !== String(row.term_id)) continue;
       const courseCode = normalize(row.course?.course_code || row.course_code);
+      const sectionKey = `sec:${courseCode}|${normalize(parent.section)}|${normalize(parent.type || 'LEC')}`;
       const key = parent.id != null
         ? `id:${parent.id}`
-        : `sec:${courseCode}|${normalize(parent.section)}|${normalize(parent.type)}`;
-      if ((parent.id != null && ids.has(parent.id)) || seen.has(key)) continue;
+        : sectionKey;
+      if ((parent.id != null && ids.has(parent.id)) || seen.has(key) || sectionKeys.has(sectionKey)) continue;
       seen.add(key);
       list.push({
         ...parent,
@@ -237,18 +249,26 @@
   }
 
   function sectionChoices(rows) {
+    const expanded = withEmbeddedParents(rows);
     const bySection = new Map();
-    for (const row of withEmbeddedParents(rows)) {
+    const explicitParent = new Map();
+    for (const row of expanded) {
       const section = normalize(row.section);
       if (!section) continue;
       if (!bySection.has(section)) bySection.set(section, []);
       bySection.get(section).push(row);
+      const parent = normalize(row.parent?.section);
+      if (parent && parent !== section && !explicitParent.has(section)) explicitParent.set(section, parent);
     }
     const known = new Set(bySection.keys());
     const childOf = new Map();
     const children = new Map();
     for (const section of known) {
-      const parent = parentSectionIn(section, known);
+      // AMIS's `parent` link is authoritative when it points at a known
+      // section. The section-name pattern is the fallback for rows that omit
+      // `parent` (not every CPT/recit name follows the same convention).
+      const explicit = explicitParent.get(section);
+      const parent = explicit && known.has(explicit) ? explicit : parentSectionIn(section, known);
       childOf.set(section, parent);
       if (parent) {
         if (!children.has(parent)) children.set(parent, []);
@@ -320,8 +340,9 @@
   const unitOfSection = value => {
     const section = normalize(value);
     const parent = parentOfSection(section);
-    if (!parent) return section;
-    return parent.replace(/\d+$/, '') || parent;
+    // Keep the parent's digits: CD11C belongs to CD1, not to CD. The known-set
+    // resolver in sectionChoices handles WX1R -> WX when WX is the lecture.
+    return parent || section;
   };
 
   const sameUnitPair = (a, b) => {
@@ -330,8 +351,14 @@
     const parentB = parentOfSection(b);
     if (parentA && parentA === b) return true;
     if (parentB && parentB === a) return true;
+    // A recit such as WX1R can point at WX1 while the lecture is WX.
+    const strippedA = parentA?.replace(/\d+$/, '');
+    const strippedB = parentB?.replace(/\d+$/, '');
+    if (strippedA && strippedA === b) return true;
+    if (strippedB && strippedB === a) return true;
     // Two different child alternatives of one lecture are not one unit.
     if (parentA && parentB && parentA === parentB) return false;
+    if (strippedA && strippedB && strippedA === strippedB) return false;
     return unitOfSection(a) === unitOfSection(b);
   };
 

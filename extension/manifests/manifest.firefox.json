@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Elbi GradeSim",
-  "version": "2.37.0",
+  "version": "2.38.0",
   "browser_specific_settings": {
     "gecko": {
       "id": "elbigradesim@stimmie.dev",

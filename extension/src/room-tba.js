@@ -22,6 +22,9 @@
   const HISTORY_KEY = 'amisPlannerHistory';
   const HISTORY_LIMIT = 50;
   const APPLY_STALE_MS = 3 * 60 * 1000;
+  // Create a Schedule is allowed to use a recent cache. Older data is
+  // refreshed silently in the background after the press, never before it.
+  const CLASS_REFRESH_AFTER_CREATE_MS = 15 * 60 * 1000;
   const history = { undo: [], redo: [], last: null, ready: false };
   let historySaved = false;
   let lastApplyHeartbeat = 0;
@@ -253,7 +256,7 @@
   // ---- 2018 BSCS curriculum picker + randomized schedule -----------------
   const scheduleData = globalThis.GradeSimPlannerSchedule || null;
   let curriculumHost = null;
-  const programState = { select: null, signature: '', code: '' };
+  const programState = { select: null, signature: '', code: '', reported: '' };
   const PROGRAM_SESSION_KEY = 'gradesimPlannerProgram';
   const YEAR_SESSION_KEY = 'gradesimPlannerYear';
   const AUTO_RELOAD_SESSION_KEY = 'gradesimPlannerAutoReload';
@@ -330,20 +333,53 @@
       copy.textContent = text;
       view.programSelect.append(copy);
     }
-    // Keep the chosen programme across planner re-renders. Only restore it
-    // after our own one-time reload; a fresh tab or a normal reload starts on
-    // Pick a Program as required.
+    // Keep the chosen programme across planner re-renders. A fresh tab uses
+    // the extension's saved default (passed in the URL); a tab that already
+    // chose something keeps its session choice. The default is only updated
+    // by the background when the AMIS tab closes.
     const autoReload = readSession(AUTO_RELOAD_SESSION_KEY) === '1';
     if (autoReload) writeSession(AUTO_RELOAD_SESSION_KEY, '');
-    if (!programState.code && autoReload) programState.code = readSession(PROGRAM_SESSION_KEY);
+    if (!programState.code) programState.code = readSession(PROGRAM_SESSION_KEY);
+    if (!programState.code) {
+      try {
+        const fromUrl = new URL(location.href).searchParams.get('program') || '';
+        programState.code = programCodeFor(fromUrl);
+      } catch { /* optional */ }
+    }
+    if (!programState.code) {
+      const selected = select.selectedOptions?.[0];
+      programState.code = programCodeFor(String(selected?.textContent || '').trim());
+    }
     const chosen = programState.code
       ? [...view.programSelect.options].find(option => programCodeFor(option.textContent) === programState.code)
       : null;
     view.programSelect.value = chosen ? chosen.value : '';
     view.programCode = chosen ? programState.code : '';
     if (!chosen) programState.code = '';
+    // Keep the planner's hidden select in step with the restored default.
+    if (chosen && select.value !== chosen.value) {
+      select.value = chosen.value;
+      try { select.dispatchEvent(new Event('change', { bubbles: true })); } catch { /* optional */ }
+    }
+    reportProgram(programState.code);
     rebuildCurriculum(view, { restoreYear: autoReload });
   }
+
+  // Tell the background the programme currently shown in this AMIS tab. It is
+  // only promoted to the saved default when the AMIS tab closes.
+  function reportProgram(program, { force = false } = {}) {
+    const code = String(program || '').trim().toUpperCase();
+    if (!force && programState.reported === code) return;
+    programState.reported = code;
+    let embedded = false;
+    try { embedded = globalThis.top !== globalThis; } catch { embedded = true; }
+    try {
+      chrome.runtime.sendMessage?.({ type: 'GRADESIM_REMEMBER_PROGRAM', program: code, embedded })?.catch?.(() => {});
+    } catch { /* optional */ }
+  }
+  // A reload or tab close re-sends the last choice even if the worker restarted
+  // and lost its in-memory copy.
+  try { globalThis.addEventListener?.('pagehide', () => reportProgram(programState.code, { force: true })); } catch { /* optional */ }
 
   // Mirror the choice onto the planner's hidden select so its plan follows.
   function chooseProgram(view, option) {
@@ -353,6 +389,7 @@
     view.programCode = programState.code;
     view.showAllSubjects = false;
     writeSession(PROGRAM_SESSION_KEY, programState.code);
+    reportProgram(programState.code);
     writeSession(YEAR_SESSION_KEY, '');
     clearGeneratedSchedule(view);
     if (select && option) {
@@ -675,11 +712,17 @@
   // the busy set so a repaired activity cannot overlap them.
   function planBusyExcluding(term, excludedCode, excludedSection = '') {
     const code = normalizeText(excludedCode);
-    const unit = excludedSection ? sectionUnit(excludedSection) : '';
+    const offerings = plannerScheduleOfferings(extractPlannedCourses(term), term);
+    const courseOfferings = offerings.filter(offering => normalizeText(offering.course?.course_code) === code);
+    const names = sectionNamesIn(courseOfferings);
+    const excludedOffering = excludedSection
+      ? courseOfferings.find(offering => normalizeText(offering.section) === normalizeText(excludedSection))
+      : null;
+    const unit = excludedSection ? resolveUnitIn(names, excludedSection, excludedOffering?.type) : '';
     const busy = [];
-    for (const offering of plannerScheduleOfferings(extractPlannedCourses(term), term)) {
+    for (const offering of offerings) {
       const offeringCode = normalizeText(offering.course?.course_code);
-      if (offeringCode === code && (!unit || sectionUnit(offering.section) === unit)) continue;
+      if (offeringCode === code && (!unit || resolveUnitIn(names, offering.section, offering.type) === unit)) continue;
       for (const date of offering.class_dates || []) {
         const days = data.meetingDays(date?.date);
         const start = data.minutes(date?.start_time);
@@ -1155,7 +1198,26 @@
     }
     return section;
   };
-  const unitKey = (courseCode, section) => `${normalizeText(courseCode)}|${sectionUnit(section)}`;
+  function sectionNamesIn(sections) {
+    return new Set((sections || [])
+      .map(section => normalizeText(section?.section))
+      .filter(Boolean));
+  }
+  // Resolve a child against the sections actually present in this schedule.
+  // ST2R -> ST2 when ST2 is the lecture, otherwise ST; CD11C -> CD1; B2C -> B.
+  function resolveUnitIn(names, section, type) {
+    const value = normalizeText(section);
+    // A lecture is its own unit even if its name ends in digits (ST2, CD1).
+    if ((normalizeText(type) || 'LEC') === 'LEC') return value;
+    const parent = sectionUnit(value);
+    if (parent !== value && names.has(parent)) return parent;
+    const stripped = parent.replace(/\d+$/, '');
+    if (stripped && names.has(stripped)) return stripped;
+    return parent;
+  }
+  function unitKeyIn(names, courseCode, section, type) {
+    return `${normalizeText(courseCode)}|${resolveUnitIn(names, section, type)}`;
+  }
 
   // While a generation owns the planner, the plan tabs must not change: every
   // Add press lands in whichever tab is active. A capture listener stops the
@@ -1215,6 +1277,20 @@
       return plan.some(item => normalizeText(item?.section) === normalizeText(entry.section));
     }
     return plan.some(item => sectionUnit(item?.section) === unit);
+  }
+
+  // A child can satisfy planContainsSection for its unit while the exact
+  // lecture is absent. Room TBA recognises A-1L but not a CPT such as B2C, so
+  // after adding B2C the lecture B still needs a direct plan write.
+  function exactPlanContains(entry) {
+    const code = normalizeText(entry?.courseCode);
+    const section = normalizeText(entry?.section);
+    const type = normalizeText(entry?.type) || 'LEC';
+    if (!code || !section) return false;
+    return activePlanSections(null).some(item =>
+      normalizeText(item?.courseCode) === code
+      && normalizeText(item?.section) === section
+      && (normalizeText(item?.type) || 'LEC') === type);
   }
 
   async function plannerRowFor(entry) {
@@ -1318,8 +1394,9 @@
     // One press per offering unit: the planner's toggle adds the lecture and
     // its lab/recit together.
     const units = new Map();
+    const sectionNames = sectionNamesIn(sections);
     for (const section of sections) {
-      const key = unitKey(section.courseCode, section.section);
+      const key = unitKeyIn(sectionNames, section.courseCode, section.section, section.type);
       const current = units.get(key);
       if (!current) {
         units.set(key, section);
@@ -1365,6 +1442,15 @@
     }
     const remaining = targets.filter(section => !planContainsSection(section));
     for (const section of remaining) unplaced.push(`${section.courseCode} ${section.section}`);
+    // Room TBA does not link every CPT name to its lecture. If the exact
+    // lecture is missing, report the unit as incomplete so the caller writes
+    // the full offering directly instead of leaving a CPT-only plan.
+    const missingLectures = sections.filter(section =>
+      normalizeText(section.type) === 'LEC' && !exactPlanContains(section));
+    for (const lecture of missingLectures) {
+      const label = `${lecture.courseCode} ${lecture.section}`;
+      if (!unplaced.includes(label)) unplaced.push(label);
+    }
     return { placed: placedCount(), unplaced };
   }
 
@@ -1729,6 +1815,16 @@
         view.curriculumStatus.textContent = 'Choose a programme and year/semester first.';
         return;
       }
+      // The press is the trigger, not a gate: the plan is built from the cache
+      // immediately and a stale list is refreshed silently afterwards.
+      const term = view.slot?.dataset?.term || cache?.term || null;
+      const cached = classesForTerm(term);
+      const cacheMatches = cache && term != null && String(cache.term) === String(term);
+      const cacheAge = cacheMatches ? Date.now() - Number(cache.fetchedAt || 0) : Infinity;
+      if (term != null && cached.length && cacheAge > CLASS_REFRESH_AFTER_CREATE_MS) {
+        debugLog('silent class refresh scheduled', { term, ageMs: cacheAge });
+        setTimeout(() => { void silentRefreshClasses(term); }, 0);
+      }
       await createYearScheduleFromData(view, yearKey, entry, groups, { planId });
     } catch (error) {
       try { console.info('[GradeSim] create schedule failed', error); } catch { /* logging is optional */ }
@@ -1786,6 +1882,21 @@
       await sleep(50);
     }
     return { ok: false, reason: result?.error || 'AMIS classes for this term did not arrive; open AMIS on that term and log in.' };
+  }
+
+  // Post-Create recache: no status text, no waiting, no toast. The background
+  // writes the new cache; the planner's storage listener swaps it in.
+  async function silentRefreshClasses(term) {
+    try {
+      const result = await chrome.runtime.sendMessage({ type: 'AMIS_INSTRUCTORS_REFRESH', term, wait: true });
+      debugLog('silent class refresh finished', {
+        ok: Boolean(result?.ok),
+        reason: result?.ok ? 'updated' : (result?.error || 'unknown'),
+        ms: result?.ms ?? null,
+      });
+    } catch (error) {
+      debugLog('silent class refresh failed', { reason: error?.message || 'message failed' });
+    }
   }
 
   // Fallback: build from the AMIS class list and write the plan directly.
@@ -2117,9 +2228,10 @@
     if (!view?.generatedList) return;
     view.generatedList.replaceChildren();
     const merged = new Map();
+    const sectionNames = sectionNamesIn(sections);
     for (const section of sections || []) {
       if (!section?.courseCode || !section?.section) continue;
-      const key = unitKey(section.courseCode, section.section);
+      const key = unitKeyIn(sectionNames, section.courseCode, section.section, section.type);
       const member = { section: normalizeText(section.section), type: normalizeText(section.type) };
       const existing = merged.get(key);
       if (existing) {
@@ -2139,6 +2251,12 @@
         priority: scheduleData?.priorityOf?.(section.courseCode) ?? 1,
         schedules: section.schedule ? [section.schedule] : [],
       });
+    }
+    // The unit's parent is the actual lecture member, not necessarily the first
+    // component (a CPT may arrive first in the generated list).
+    for (const unit of merged.values()) {
+      const lecture = unit.members.find(member => member.type === 'LEC');
+      if (lecture) unit.section = lecture.section;
     }
     const ordered = [...merged.values()].sort((a, b) => a.priority - b.priority);
     const heading = document.createElement('div');
@@ -2166,10 +2284,12 @@
         }
         add.disabled = true;
         add.textContent = '…';
-        const planned = sections.find(item =>
-          unitKey(item.courseCode, item.section) === section.key
-          && normalizeText(item.section) !== sectionUnit(item.section))
-          || sections.find(item => unitKey(item.courseCode, item.section) === section.key)
+        const unitSections = (sections || []).filter(item =>
+          normalizeText(item.courseCode) === section.courseCode
+          && section.members.some(member => member.section === normalizeText(item.section)));
+        const planned = unitSections.find(item => normalizeText(item.type) === 'CPT')
+          || unitSections.find(item => normalizeText(item.section) !== section.section)
+          || unitSections[0]
           || { courseCode: section.courseCode, section: displaySection };
         const result = await addPlannedSection(planned);
         add.disabled = false;
@@ -2177,6 +2297,26 @@
         add.title = result.ok ? 'Added' : (result.reason || 'not added');
         if (!result.ok) {
           view.curriculumStatus.textContent = `Could not add ${section.courseCode} ${displaySection}: ${result.reason}.`;
+        }
+        if (result.ok) {
+          const lecture = unitSections.find(item => normalizeText(item.type) === 'LEC');
+          if (lecture && !exactPlanContains(lecture)) {
+            // Room TBA added the CPT but not its lecture. Write both into the
+            // plan and reload once; this is the same guaranteed path used by
+            // Create a Schedule.
+            const raw = writePlannerSections(unitSections, {
+              merge: true,
+              termId: view.slot?.dataset?.term || null,
+              replaceCourseCode: section.courseCode,
+            });
+            const wrote = persistPlannerPlan(raw);
+            debugLog('manual add lecture write', { code: section.courseCode, wrote, sections: unitSections.length });
+            if (wrote && reloadPlannerForSchedule('manual add missing lecture')) {
+              view.curriculumStatus.textContent = 'Showing your schedule in the planner…';
+              return;
+            }
+            view.curriculumStatus.textContent = `${section.courseCode} ${displaySection} added; the lecture may need a planner refresh.`;
+          }
         }
         debugLog('manual add row', {
           code: section.courseCode,
@@ -2720,6 +2860,8 @@
         if (!option || !option.value) {
           view.programCode = '';
           programState.code = '';
+          writeSession(PROGRAM_SESSION_KEY, '');
+          reportProgram('');
           view.showAllSubjects = false;
           rebuildCurriculum(view);
           return;
@@ -2884,7 +3026,10 @@
 
       syncLockState();
     }
-    if (usable() && cache.classes && posted !== cache.fetchedAt && document.querySelector('[data-amis-connect]')) {
+    // Do not hand a fresh class list to Room TBA while it is generating or
+    // applying: its live overlay can re-render the grid under the automation.
+    const plannerBusy = applyLocked() || [...connectViews].some(item => item.generating || item.preparing);
+    if (!plannerBusy && usable() && cache.classes && posted !== cache.fetchedAt && document.querySelector('[data-amis-connect]')) {
       posted = cache.fetchedAt;
       window.postMessage({ type: 'ROOM_TBA_LIVE_CLASSES', term: Number(cache.term), classes: cache.classes }, location.origin);
     }

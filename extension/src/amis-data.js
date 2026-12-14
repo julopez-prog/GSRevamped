@@ -92,17 +92,22 @@
     const section = normalize(value);
     const hyphenated = section.match(/^(.+)-\d+[A-Z]+$/);
     if (hyphenated?.[1]) return hyphenated[1];
-    const compactLab = section.match(/^(.+)\dL$/);
-    if (compactLab?.[1]) return compactLab[1];
+    // Recit suffix before the compact pattern: AB1R belongs to AB1 (or AB if
+    // AB1 is absent), not directly to AB. This also keeps WX1R -> WX1 -> WX.
     if (section.endsWith('R') && section.length > 1) return section.slice(0, -1);
+    // Greedy so CD11C belongs to CD1, and wide enough for CPT components
+    // such as ABE 52 B2C -> B.
+    const compactChild = section.match(/^(.+)\d+[A-Z]+$/);
+    if (compactChild?.[1]) return compactChild[1];
     return null;
   };
 
   const sectionUnit = value => {
     const section = normalize(value);
     const parent = sectionParent(section);
-    if (!parent) return section;
-    return parent.replace(/\d+$/, '') || parent;
+    // Keep the parent's digits: CD11C belongs to CD1, not to CD. A recit such
+    // as WX1R is still paired with WX by the stripped-parent check below.
+    return parent || section;
   };
 
   const sameUnitPair = (a, b) => {
@@ -111,14 +116,30 @@
     const parentB = sectionParent(b);
     if (parentA && parentA === b) return true;
     if (parentB && parentB === a) return true;
+    const strippedA = parentA?.replace(/\d+$/, '');
+    const strippedB = parentB?.replace(/\d+$/, '');
+    if (strippedA && strippedA === b) return true;
+    if (strippedB && strippedB === a) return true;
     // Two different child alternatives of one lecture are not one unit.
     if (parentA && parentB && parentA === parentB) return false;
+    if (strippedA && strippedB && strippedA === strippedB) return false;
     return sectionUnit(a) === sectionUnit(b);
   };
 
   function scheduleConflicts(courses, offerings, term) {
     const sessions = [];
     const missing = [];
+    // Explicit parent links are more reliable than section-name patterns for
+    // CPT/recit components with unusual names.
+    const explicitParent = new Map();
+    for (const row of offerings || []) {
+      const rowCode = normalize(row?.course?.course_code || row?.course_code);
+      const section = normalize(row?.section);
+      const parent = normalize(row?.parent?.section);
+      if (!rowCode || !section || !parent || parent === section) continue;
+      if (term != null && row?.parent?.term_id != null && String(row.parent.term_id) !== String(term)) continue;
+      explicitParent.set(`${rowCode}|${section}`, parent);
+    }
     for (const course of courses || []) {
       const code = normalize(course?.courseCode || course?.course || course?.code);
       for (const rawSection of course?.sections || []) {
@@ -159,7 +180,9 @@
     for (let i = 0; i < sessions.length; i++) {
       for (let j = i + 1; j < sessions.length; j++) {
         const a = sessions[i], b = sessions[j];
-        if (a.courseCode === b.courseCode && sameUnitPair(a.section, b.section)) continue;
+        const explicitSameUnit = explicitParent.get(`${a.courseCode}|${a.section}`) === b.section
+          || explicitParent.get(`${b.courseCode}|${b.section}`) === a.section;
+        if (a.courseCode === b.courseCode && (sameUnitPair(a.section, b.section) || explicitSameUnit)) continue;
         const days = a.days.filter(day => b.days.includes(day));
         if (days.length && a.start < b.end && b.start < a.end) {
           conflicts.push({ first: a, second: b, days, start: Math.max(a.start, b.start), end: Math.min(a.end, b.end) });

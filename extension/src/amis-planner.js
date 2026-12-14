@@ -109,8 +109,6 @@
     });
   }
 
-  // Fetch the class list on every full AMIS page load: a refreshed tab or a
-  // newly opened AMIS tab is the default trigger. No one-hour freshness skip.
   async function activeTermId() {
     try {
       const payload = await get('/scheduled-features/student_enlistment?role=student');
@@ -121,6 +119,37 @@
     }
   }
 
+  // A tiny metadata key lets the page decide whether a cache exists without
+  // reading the multi-megabyte class list on every AMIS load.
+  async function classCacheMeta(term) {
+    try {
+      const stored = await chrome.storage.local.get('amisClassMeta');
+      const meta = stored?.amisClassMeta;
+      // The meta key always describes the one class cache. If it is for another
+      // term, this term has no cache; no need to read the full list.
+      if (meta && Number(meta.fetchedAt) > 0) {
+        return { ...meta, count: Number(meta.count) || 0, matches: String(meta.term) === String(term) };
+      }
+    } catch { /* fall through to the full cache */ }
+    try {
+      const stored = await chrome.storage.local.get('amisInstructors');
+      const cache = stored?.amisInstructors;
+      if (cache && Number(cache.fetchedAt) > 0) {
+        const meta = { term: String(cache.term), fetchedAt: Number(cache.fetchedAt), count: cache.classes?.length || 0 };
+        const matches = String(cache.term) === String(term);
+        // Only persist the pointer for this term. A different term's cache is
+        // left for the background/planner to replace, avoiding a meta/cache race.
+        if (matches) {
+          try { await chrome.storage.local.set({ amisClassMeta: meta }); } catch { /* optional */ }
+        }
+        return { ...meta, matches };
+      }
+    } catch { /* optional */ }
+    return null;
+  }
+
+  // A full AMIS page load only fetches when this term has no cache at all.
+  // Explicit Refresh and the silent post-Create refresh are the recache points.
   async function autoRefreshClassesOnLoad() {
     try {
       await pageIdle();
@@ -129,6 +158,30 @@
       if (apply?.amisApplySchedule?.active) return;
       const term = await activeTermId();
       if (!term) return;
+      const meta = await classCacheMeta(term);
+      if (meta?.matches) {
+        try {
+          console.info('[GradeSim] AMIS class cache reused', {
+            term,
+            trigger: 'amis-tab-load',
+            count: meta.count,
+            ageMs: Date.now() - Number(meta.fetchedAt || 0),
+          });
+        } catch { /* optional */ }
+        return;
+      }
+      if (meta) {
+        // Do not overwrite the planner's cache for another term. The planner
+        // asks for its own term when it needs one.
+        try {
+          console.info('[GradeSim] AMIS class cache belongs to another term', {
+            term,
+            cachedTerm: meta.term,
+            count: meta.count,
+          });
+        } catch { /* optional */ }
+        return;
+      }
       const started = Date.now();
       const result = await requestClassRefresh(term, { wait: true });
       try {
@@ -151,6 +204,7 @@
   let dialogControls = null;
   let dialogControlState = new Map();
   let applyHeartbeat = null;
+  let applyNoticeTimer = null;
 
   // While the run is alive, tell the planner it is alive. A closed AMIS tab or
   // a crashed run stops the heartbeat, and the planner unlocks itself instead
@@ -314,13 +368,28 @@
     showApplyOverlay(Boolean(nextState?.active), nextState?.message || WAIT_MESSAGE);
   }
 
+  function dismissApplyNotice(notice) {
+    if (!notice) return;
+    notice.style.opacity = '0';
+    notice.style.transform = 'translateY(-6px)';
+    setTimeout(() => notice.remove(), 350);
+  }
+
   function showApplyNotice(message, isError = false) {
+    if (applyNoticeTimer) clearTimeout(applyNoticeTimer);
+    applyNoticeTimer = null;
+    root.querySelector?.('[data-gradesim-apply-notice]')?.remove();
     const notice = element('div', message);
     notice.setAttribute('role', isError ? 'alert' : 'status');
-    notice.style.cssText = `position:fixed;top:18px;right:18px;z-index:2147483647;max-width:min(520px,calc(100vw - 36px));padding:12px 16px;border:1px solid ${isError ? '#dc2626' : '#86efac'};border-radius:8px;background:${isError ? '#fef2f2' : '#dcfce7'};color:${isError ? '#991b1b' : '#166534'};font:600 14px/1.4 system-ui,sans-serif;box-shadow:0 4px 16px #0002`;
-    root.querySelector?.('[data-gradesim-apply-notice]')?.remove();
     notice.setAttribute('data-gradesim-apply-notice', 'true');
+    // Below the AMIS header and click-through, so it can never cover the
+    // account menu while it is visible. It fades on its own afterwards.
+    notice.style.cssText = `position:fixed;top:72px;right:18px;z-index:2147483647;max-width:min(520px,calc(100vw - 36px));padding:12px 16px;border:1px solid ${isError ? '#dc2626' : '#86efac'};border-radius:8px;background:${isError ? '#fef2f2' : '#dcfce7'};color:${isError ? '#991b1b' : '#166534'};font:600 14px/1.4 system-ui,sans-serif;box-shadow:0 4px 16px #0002;pointer-events:none;opacity:1;transition:opacity .35s ease,transform .35s ease`;
     root.append(notice);
+    applyNoticeTimer = setTimeout(() => {
+      applyNoticeTimer = null;
+      dismissApplyNotice(notice);
+    }, isError ? 12000 : 6000);
   }
 
   function waitUntil(check, { timeout = 30000, interval = FAST_POLL, description = 'AMIS page' } = {}) {
@@ -1761,13 +1830,20 @@
   setInterval(() => {
     const token = localStorage.getItem('auth._token.local');
     if (token !== previousToken) {
+      const switchedAccount = Boolean(token && token !== 'false'
+        && previousToken && previousToken !== 'false');
       previousToken = token;
       live = null;
       if (token && token !== 'false') {
-        // A login is a new AMIS session: refresh the class list by default.
+        if (switchedAccount) {
+          // Never reuse the previous account's class cache or instructor names.
+          chrome.storage.local.remove(['amisInstructors', 'amisClassMeta', 'amisClassRefresh']);
+          try { chrome.runtime.sendMessage?.({ type: 'AMIS_CLASS_CREDENTIALS', token: '' })?.catch?.(() => {}); } catch { /* optional */ }
+        }
+        // A login is a new AMIS session: refresh only if this term has no cache.
         void autoRefreshClassesOnLoad();
       } else {
-        chrome.storage.local.remove(['amisInstructors', 'amisClassRefresh']);
+        chrome.storage.local.remove(['amisInstructors', 'amisClassMeta', 'amisClassRefresh']);
         try { chrome.runtime.sendMessage?.({ type: 'AMIS_CLASS_CREDENTIALS', token: '' })?.catch?.(() => {}); } catch { /* optional */ }
       }
     }

@@ -94,6 +94,32 @@ async function page(pages, tokenChange = false) {
   assert.strictEqual(p.data.scheduleConflicts([
     { courseCode: 'CMSC 60', sections: ['AB', 'AB1R'] },
   ], recitRows, 1262).conflicts.length, 0, 'a recit and its lecture are not two overlapping subjects');
+  const cptRows = [
+    { course: { course_code: 'ABE 52' }, section: 'B', term_id: 1262,
+      class_dates: [{ date: 'W', start_time: '9:00 AM', end_time: '10:00 AM' }] },
+    { course: { course_code: 'ABE 52' }, section: 'B2C', term_id: 1262,
+      parent: { section: 'B', type: 'LEC', term_id: 1262 },
+      class_dates: [{ date: 'W', start_time: '9:30 AM', end_time: '10:30 AM' }] },
+  ];
+  assert.strictEqual(p.data.scheduleConflicts([
+    { courseCode: 'ABE 52', sections: ['B', 'B2C'] },
+  ], cptRows, 1262).conflicts.length, 0, 'a CPT component and its lecture are one unit');
+  const numericChildRows = [
+    { course: { course_code: 'FPPS 183' }, section: 'CD1', term_id: 1262,
+      class_dates: [{ date: 'M', start_time: '8:00 AM', end_time: '9:00 AM' }] },
+    { course: { course_code: 'FPPS 183' }, section: 'CD11C', term_id: 1262,
+      parent: { section: 'CD1', type: 'LEC', term_id: 1262 },
+      class_dates: [{ date: 'M', start_time: '8:00 AM', end_time: '9:00 AM' }] },
+    { course: { course_code: 'FPPS 183' }, section: 'CD21C', term_id: 1262,
+      parent: { section: 'CD2', type: 'LEC', term_id: 1262 },
+      class_dates: [{ date: 'M', start_time: '8:00 AM', end_time: '9:00 AM' }] },
+  ];
+  assert.strictEqual(p.data.scheduleConflicts([
+    { courseCode: 'FPPS 183', sections: ['CD1', 'CD11C'] },
+  ], numericChildRows, 1262).conflicts.length, 0, 'CD11C is one unit with CD1');
+  assert.strictEqual(p.data.scheduleConflicts([
+    { courseCode: 'FPPS 183', sections: ['CD11C', 'CD21C'] },
+  ], numericChildRows, 1262).conflicts.length, 1, 'different CPT alternatives are separate units');
   const tbaRows = [
     { course: { course_code: 'CMSC 199' }, section: 'A', term_id: 1262,
       class_dates: [{ date: 'TBA', start_time: '', end_time: '' }] },
@@ -317,30 +343,47 @@ async function page(pages, tokenChange = false) {
   assert(/curriculum-generated__add/.test(roomSource), 'each generated row has an Add button that presses the planner');
   const plannerSource = source('amis-planner');
   const backgroundSource = source('background');
-  assert(/autoRefreshClassesOnLoad/.test(plannerSource) && /AMIS_INSTRUCTORS_REFRESH/.test(plannerSource),
-    'AMIS refreshes its class cache on load through the background worker');
-  assert(!/plannerFresh|const fresh = stored/.test(plannerSource) && /trigger: 'amis-tab-load'/.test(plannerSource),
-    'AMIS refreshes classes on every full tab load, not only after an hour');
+  assert(/autoRefreshClassesOnLoad/.test(plannerSource) && /classCacheMeta/.test(plannerSource),
+    'AMIS reuses its class cache on load and only fetches when the term has none');
+  assert(/trigger: 'amis-tab-load'/.test(plannerSource) && /AMIS class cache reused/.test(plannerSource),
+    'cache reuse and first-time refresh are logged separately');
   assert(/fetchInstructorsLocally/.test(plannerSource) && /requestClassRefresh/.test(plannerSource),
     'the AMIS page only uses its local fetch as a fallback');
   assert(/function pageIdle\(/.test(plannerSource) && /requestIdleCallback/.test(plannerSource),
     'the automatic refresh waits for AMIS to finish booting');
-  assert(/async function autoRefreshClassesOnLoad[\s\S]{0,700}requestClassRefresh/.test(plannerSource)
-    && !/async function autoRefreshClassesOnLoad[\s\S]{0,700}fetchInstructorsLocally/.test(plannerSource),
-    'the automatic refresh does not parse the class list on the AMIS page');
+  assert(/async function autoRefreshClassesOnLoad[\s\S]{0,2200}classCacheMeta/.test(plannerSource)
+    && /if \(meta\?\.matches\)[\s\S]{0,400}return;/.test(plannerSource)
+    && /AMIS class cache belongs to another term/.test(plannerSource)
+    && !/async function autoRefreshClassesOnLoad[\s\S]{0,2200}fetchInstructorsLocally/.test(plannerSource),
+    'the automatic load path does not parse the class list on the AMIS page');
   assert(!/async function fetchInstructorsLocally[\s\S]{0,800}remove\('amisInstructors'\)/.test(plannerSource),
     'a failed refresh preserves the previous class cache');
-  assert(/if \(token && token !== 'false'\)[\s\S]{0,160}autoRefreshClassesOnLoad/.test(plannerSource),
+  assert(/if \(token && token !== 'false'\)[\s\S]{0,700}autoRefreshClassesOnLoad/.test(plannerSource),
     'logging in to AMIS refreshes classes by default');
   assert(/importScripts\('amis-data\.js'\)/.test(backgroundSource) && /AMIS_PAGE_CONCURRENCY/.test(backgroundSource)
     && /fetchAmisClassPage/.test(backgroundSource),
     'the background worker fetches and maps the class list in parallel');
   assert(/AMIS_INSTRUCTORS_REFRESH/.test(backgroundSource) && /wait !== false/.test(backgroundSource),
     'the planner can return immediately while classes refresh');
+  assert(/AMIS_CLASS_META_KEY/.test(backgroundSource) && /classCacheMeta/.test(plannerSource),
+    'a small metadata key avoids reading the full class list on load');
+  assert(/switchedAccount/.test(plannerSource) && /amisClassMeta/.test(plannerSource),
+    'switching AMIS accounts clears the previous class cache');
   assert(/amisClassRefresh/.test(backgroundSource) && /amisClassRefresh/.test(roomSource),
     'refresh progress is reported without blocking the planner');
   assert(/cacheReady = chrome\.storage\.local\.get\(\['amisInstructors'/.test(roomSource),
     'the planner reads the class cache once at startup');
+  assert(/CLASS_REFRESH_AFTER_CREATE_MS/.test(roomSource) && /silentRefreshClasses/.test(roomSource)
+    && /silent class refresh scheduled/.test(roomSource),
+    'a stale cache refreshes silently after Create a Schedule');
+  assert(/function exactPlanContains\(/.test(roomSource) && /missingLectures/.test(roomSource)
+    && /manual add lecture write/.test(roomSource),
+    'a CPT added without its lecture falls back to a full offering write');
+  assert(/GRADESIM_REMEMBER_PROGRAM/.test(roomSource) && /GRADESIM_REMEMBER_PROGRAM/.test(backgroundSource)
+    && /tabs\.onRemoved/.test(backgroundSource),
+    'the planner program becomes the default only when the AMIS tab closes');
+  assert(/searchParams\.get\('program'\)/.test(roomSource) && /reportProgram\(programState\.code\)/.test(roomSource),
+    'a new tab restores the saved default program and reports the current one');
   assert(!/if \(!isGradeSim && validTerm\(currentTerm\)\) void refresh/.test(plannerSource)
     && /if \(!isGradeSim && validTerm\(currentTerm\)\) void sendLive\(\)/.test(plannerSource),
     'switching to the Class schedule tab uses the cache instead of refetching');
@@ -427,6 +470,9 @@ async function page(pages, tokenChange = false) {
     assert(!/\b(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(source(name)), `${name}.js must not use innerHTML/outerHTML/insertAdjacentHTML`);
   }
   const applyAutomation = source('amis-planner');
+  assert(/function dismissApplyNotice\(/.test(applyAutomation) && /applyNoticeTimer/.test(applyAutomation)
+    && /pointer-events:none/.test(applyAutomation),
+    'the apply notice fades out and never blocks the AMIS account menu');
   assert(/function pressKey\(/.test(applyAutomation), 'Remove controls use the keyboard event fallback');
   assert(/enableBookmarkedRemove/.test(applyAutomation), 'disabled Remove controls are handled for bookmarked rows');
   assert(/const maxRemovals = 100/.test(applyAutomation), 'removal processing has a finite retry bound');
@@ -637,6 +683,7 @@ async function page(pages, tokenChange = false) {
   let bgFetchToken = 'Bearer synthetic-token';
   let bgTabs = [];
   let bgTabMessages = {};
+  let bgTabRemoved = null;
   const bgFetch = async (url, options) => {
     bgFetchCalls += 1;
     const parsed = new URL(url);
@@ -675,6 +722,7 @@ async function page(pages, tokenChange = false) {
         create: async () => ({ id: 1 }),
         update: async () => {},
         sendMessage: async (tabId, message) => bgTabMessages[tabId]?.(message),
+        onRemoved: { addListener(fn) { bgTabRemoved = fn; } },
       },
       runtime: {
         onMessage: { addListener(fn) { messageHandler = fn; } },
@@ -733,6 +781,28 @@ async function page(pages, tokenChange = false) {
     'a course code with a period is accepted for AMIS apply');
   assert(bgStore.amisApplySchedule.courses.some(course => course.courseCode === 'IE 151'));
 
+  // The planner's programme becomes the saved default only when its AMIS tab closes.
+  assert.strictEqual(typeof bgTabRemoved, 'function', 'the background watches tab closes');
+  const remembered = await sendBackground({
+    type: 'GRADESIM_REMEMBER_PROGRAM', program: 'BSABE',
+  }, { url: 'https://room-tba.uplb.tools/amis-planner', tab: { id: 9, url: 'https://amis.uplb.edu.ph/student/enrollment' } });
+  assert.deepStrictEqual(plain(remembered), { ok: true });
+  assert.strictEqual(bgStore.gradesimTabPrograms?.['9']?.program, 'BSABE');
+  bgTabRemoved(9);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.strictEqual(bgStore.selectedProgram, 'BSABE', 'closing the AMIS tab promotes its programme to the default');
+  assert.strictEqual(bgStore.gradesimTabPrograms?.['9'], undefined);
+  assert.deepStrictEqual(plain(await sendBackground({
+    type: 'GRADESIM_REMEMBER_PROGRAM', program: 'BSABE',
+  }, { url: 'https://room-tba.uplb.tools/planner', tab: { id: 10, url: 'https://room-tba.uplb.tools/planner' } })), { ok: false },
+  'a standalone Room TBA tab does not change the AMIS default');
+  assert.deepStrictEqual(plain(await sendBackground({
+    type: 'GRADESIM_REMEMBER_PROGRAM', program: 'BSABE', embedded: true,
+  }, { url: 'https://room-tba.uplb.tools/amis-planner', tab: { id: 11, url: 'https://room-tba.uplb.tools/amis-planner' } })), { ok: true },
+  'the embedded planner can report its programme when the top tab URL is hidden');
+  bgTabRemoved(11);
+  await new Promise(resolve => setTimeout(resolve, 20));
+
   // AMIS class refresh runs in the background, maps compact rows, and never
   // stores the token or instructor user ids.
   const bgRow = {
@@ -764,6 +834,8 @@ async function page(pages, tokenChange = false) {
   assert(!JSON.stringify(bgStore).includes('private-user-id'));
   assert(!JSON.stringify(bgStore).includes('synthetic-token'), 'the AMIS token is never persisted');
   assert.strictEqual(bgStore.amisClassRefresh.state, 'done');
+  assert.strictEqual(bgStore.amisClassMeta.term, '1262');
+  assert.strictEqual(bgStore.amisClassMeta.count, 2);
 
   // Two tabs asking for the same term share one background fetch.
   bgFetchPages = [[bgRow]];

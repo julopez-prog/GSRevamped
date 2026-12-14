@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.38.0 (2026-12-14)
+
+- **CPT components now stay with their lecture.** `ABE 52 B2C` and `B1C` are alternatives under `ABE 52 B`, not standalone subjects. The engine previously only recognized compact child names ending in `L` or `R`, so CPT names such as `B2C` bypassed grouping; the scheduler could place the CPT without its lecture (or the lecture without the CPT). `parentOfSection` now uses a greedy `^(.+)\d+[A-Z]+$` pattern (`B2C` → `B`, `CD11C` → `CD1`), `sectionChoices` prefers AMIS's explicit `parent` link, and `amis-data.js` uses the same rule for Apply conflict validation. A parent from another term is ignored. Room TBA's Add recognises `A-1L` but not `B2C`, so GradeSim now detects the missing exact lecture after the Add pass and writes the full lecture + CPT offering once, then reloads.
+- **Class refresh is cache-first.** A full AMIS load reuses the cached class list for the active term; it fetches only when that term has no cache. If the cache belongs to another planner term, the AMIS page leaves it alone and the planner asks for its own term when needed. The new small `amisClassMeta` key (`term`, `fetchedAt`, `count`) lets the page decide without reading the multi-megabyte list. Explicit **Refresh classes from AMIS** is still the manual recache point.
+- **Create a Schedule refreshes silently after the press.** If the cache is older than 15 minutes, the planner starts a background refresh without changing the status text or waiting. The engine builds from the current cache; the next run/repair uses the fresh list.
+- **The planner programme becomes the default only when the AMIS tab closes.** The background tracks the programme per AMIS tab in `gradesimTabPrograms`. `tabs.onRemoved` promotes the last value to `selectedProgram`, so with several AMIS tabs the last one closed wins. A new AMIS tab restores the default from the URL, while a reload keeps the tab's session choice.
+- **The Apply completion notice no longer blocks the account menu.** It sits below the AMIS header, is `pointer-events:none`, and fades after 6 seconds (12 for errors).
+- **Switching AMIS accounts clears the previous class cache and instructor names** before the new session can reuse them.
+- The planner does not hand a fresh class list to Room TBA while it is generating or applying, avoiding a live-overlay re-render under the automation.
+- Added regression tests for CPT grouping (including multi-digit parents and explicit parent links), Apply conflict units, tab-close programme promotion, cache metadata, and the notice fade.
+
 ## 2.37.0 (2026-12-14)
 
 - **AMIS class refresh no longer blocks the page.** The AMIS class list is about 13,000 rows and several megabytes. Fetching, `JSON.parse` and compacting it in the content script froze the AMIS page for roughly ten seconds. Those steps now run in the background service worker; the AMIS page only supplies its token and session id. `background.js` loads `amis-data.js` with `importScripts`, and the Firefox background script loads it before `background.js`.

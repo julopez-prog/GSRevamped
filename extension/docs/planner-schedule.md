@@ -16,9 +16,11 @@ wrong labs, and failed Add presses.
 
 ## Class refresh
 
-AMIS refreshes its class list by default on every full AMIS page load: reloading
-the tab, opening a newly created AMIS tab, or logging in. There is no one-hour
-freshness skip.
+The class list is cached, not re-downloaded on every AMIS load. A full load
+(reload, new AMIS tab, or login) reuses the cache for the active term and only
+fetches when that term has no cache at all. A small `amisClassMeta` key
+(`term`, `fetchedAt`, `count`) makes that decision without reading the
+multi-megabyte list.
 
 The fetch, JSON parse and compact mapping run in the **background service
 worker**, not on the AMIS page. A term has roughly 13,000 class rows and several
@@ -30,19 +32,42 @@ memory and is never written to storage. The automatic refresh waits for the
 page's load/idle window and is skipped while a schedule application is active,
 so it does not compete with AMIS's own requests or the Apply automation.
 
-`amisInstructors` is replaced only after every page succeeds, so a network
-error or an expired session keeps the last good cache instead of leaving the
-planner with zero classes. Logging out clears the cache and the remembered
-session.
+`amisInstructors` and `amisClassMeta` are replaced only after every page
+succeeds, so a network error or an expired session keeps the last good cache
+instead of leaving the planner with zero classes. Logging out clears both and
+the remembered session. Switching AMIS accounts also clears them before the new
+session can reuse the previous account's class list.
 
-Opening the **Class schedule** tab uses the cache; it no longer triggers a full
-fetch on every switch. The planner's **Refresh classes from AMIS** button
-returns immediately when a cache exists (`wait: false`) and records progress in
-`amisClassRefresh` (`refreshing`, then `done` or `error`). The status text is
-updated from that key, so the planner stays responsive while the background
-fetch finishes. With no cache, the planner waits for the background result so
-Create a Schedule has classes to use. A local sequential fetch remains only as
-a fallback when the service worker cannot be reached.
+The planner's **Refresh classes from AMIS** button is the explicit recache
+point. It returns immediately when a cache exists (`wait: false`) and records
+progress in `amisClassRefresh` (`refreshing`, then `done` or `error`). The
+status text is updated from that key and from the class-list storage change,
+so the planner stays responsive while the background fetch finishes. With no
+cache, the planner waits for the background result so Create a Schedule has
+classes to use. A local sequential fetch remains only as a fallback when the
+service worker cannot be reached.
+
+**Create a Schedule** uses the cache immediately. If the cache is older than
+15 minutes, it also starts a silent background refresh after the press. There is
+no status text, toast, or blocking wait; the engine builds from the current
+cache and the next run/repair sees the fresh list. The generated schedule is not
+held back by the refresh.
+
+The full list is **not** written to AMIS `localStorage`: the compact cache is
+about 7.8 MB, `localStorage` is typically limited to ~5 MB per origin, and it is
+not readable by the background worker or the Room TBA origin. `chrome.storage`
+is the extension-wide cache; `amisClassMeta` is the small pointer that makes
+load-time checks cheap.
+
+## Program default
+
+The programme chosen in the planner belongs to the AMIS tab while it is open.
+The background stores the current value per AMIS tab in
+`gradesimTabPrograms`. When that AMIS tab closes, the last value is promoted to
+`selectedProgram`; with several AMIS tabs, the last one closed wins. A reload
+does not promote anything. A new AMIS tab reads `selectedProgram` from the URL
+and restores it in the planner selector, so a temporary switch in one tab does
+not change every other tab until that tab is actually closed.
 
 ## Labs, recits and TBA
 
@@ -62,6 +87,17 @@ usable time (`TBA`) is kept as unscheduled rather than rejecting the offering.
 The generated list merges the lecture and chosen child into one row and the Add
 pass presses the child row; the planner adds its lecture with it.
 
+CPT components use the same rule: `ABE 52 B2C` and `B1C` are alternatives under
+`ABE 52 B`, never standalone subjects. Grouping uses AMIS's explicit `parent`
+link first and the section-name pattern as a fallback. The compact pattern is
+greedy so `CD11C` belongs to `CD1`, not to a non-existent `CD` lecture. A parent
+from another term is never attached to a child in this term.
+
+Room TBA's own Add recognises `A-1L` but not a CPT name such as `B2C`, so it
+can record only the CPT. GradeSim checks for the exact lecture after the Add
+pass; when it is missing, it writes the full offering (lecture + CPT) into the
+plan and reloads once. The generated row's manual **Add** uses the same check.
+
 ## Apply validation
 
 **Apply to AMIS** validates the stored active plan, not course search results.
@@ -73,6 +109,10 @@ live-cache and DOM-derived times are excluded. A lecture and its own child are
 one unit; two different child alternatives are still conflict-checked. UPLB
 course codes may contain periods (`ENSC 10.1`, `BA 114.2`); the Apply payload
 validator accepts them instead of rejecting the whole plan.
+
+The **New schedule application done.** notice is click-through, sits below the
+AMIS header, and fades after 6 seconds (12 seconds for an error), so it cannot
+block the account menu.
 
 ## Schedule repair
 
