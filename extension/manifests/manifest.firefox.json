@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Elbi GradeSim",
-  "version": "2.39.0",
+  "version": "2.40.0",
   "browser_specific_settings": {
     "gecko": {
       "id": "elbigradesim@stimmie.dev",
@@ -45,6 +45,18 @@
       "background.js"
     ]
   },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "media/drumroll.mp3",
+        "media/heartbeat.mp3",
+        "media/clap.mp3"
+      ],
+      "matches": [
+        "https://room-tba.uplb.tools/*"
+      ]
+    }
+  ],
   "content_scripts": [
     {
       "matches": [

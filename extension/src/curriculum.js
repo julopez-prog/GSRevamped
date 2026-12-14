@@ -17781,7 +17781,10 @@ const BSCS_CURRICULUM = UPLB_PROGRAMS["BSCS"];
 
 // Content scripts (Class Planner) read the program database through the
 // isolated world, so expose it on the global object as well.
-if (typeof globalThis === 'object') globalThis.UPLB_PROGRAMS = UPLB_PROGRAMS;
+if (typeof globalThis === 'object') {
+  globalThis.UPLB_PROGRAMS = UPLB_PROGRAMS;
+  globalThis.UPLB_IS_GE = isGECourse;
+}
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {

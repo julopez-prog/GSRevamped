@@ -10,6 +10,9 @@
 
   const data = globalThis.GradeSimAmis;
   const normalize = value => String(value || '').trim().replace(/\s+/g, ' ').toUpperCase();
+  // A repeated enrollment is written "CHE 200 (2)" in the curriculum sheet.
+  // AMIS still calls the subject "CHE 200", so search without the suffix.
+  const baseCode = value => normalize(value).replace(/\s*\(\d+\)$/, '').trim();
 
   // The 2018 BSCS curriculum exactly as printed on the curriculum sheet.
   const BSCS_YEARS = [
@@ -55,6 +58,8 @@
 
   const GE_TOKEN = 'GE';
   const ELECTIVE_TOKEN = 'ELECTIVE';
+  const FE_TOKEN = /^FE(?:\s*\d+)?$/;
+  const MAJ_TOKEN = /^MAJ(?:\s*\d+)?$/;
 
   // Every literal course code that belongs to the BSCS curriculum. Used to keep
   // free electives from duplicating a curriculum subject.
@@ -62,26 +67,16 @@
   for (const entry of BSCS_YEARS) {
     for (const token of entry.codes) {
       const alternatives = ALTERNATIVES[normalize(token)];
-      if (alternatives) { for (const code of alternatives) CURRICULUM_CODES.add(code); continue; }
+      if (alternatives) { for (const code of alternatives) CURRICULUM_CODES.add(baseCode(code)); continue; }
       if (token === GE_TOKEN || token === ELECTIVE_TOKEN) continue;
       if (INVALID_CODES.has(normalize(token))) continue;
-      CURRICULUM_CODES.add(normalize(token));
+      CURRICULUM_CODES.add(baseCode(token));
     }
   }
   // Thesis and SP routes are both part of the programme.
   for (const code of ['CMSC 190', 'CMSC 199', 'CMSC 200']) CURRICULUM_CODES.add(code);
 
   const GE_SET = new Set(GE_ELECTIVES.map(normalize));
-
-  // Year 1-3 subjects are assumed passed when picking free electives.
-  const PASSED_THROUGH_THIRD_YEAR = new Set(
-    BSCS_YEARS.filter(entry => entry.year <= 3).flatMap(entry => entry.codes.flatMap(token => {
-      const alternatives = ALTERNATIVES[normalize(token)];
-      if (alternatives) return alternatives;
-      if (token === GE_TOKEN || token === ELECTIVE_TOKEN) return [];
-      return [normalize(token)];
-    })),
-  );
 
   const shuffle = (items, rng) => {
     const copy = items.slice();
@@ -310,14 +305,151 @@
     return true;
   }
 
+  // A GE can hide behind a major prefix (PHLO 1, HIST 1), so check the shared
+  // GE detector as well as the local BSCS elective list and catalog titles.
+  function isGeneralEducation(code, catalog, rowTitle = '') {
+    const key = normalize(code);
+    if (!key) return false;
+    if (GE_SET.has(key)) return true;
+    const title = String(rowTitle || catalog?.[key]?.title || '');
+    const check = globalThis.UPLB_IS_GE;
+    if (typeof check === 'function' && check(key, title)) return true;
+    return /^\s*\(?GE\)?(?:\b|\.)/i.test(title) || /\bGENERAL EDUCATION\b/i.test(title);
+  }
+
+  // Master's/doctoral subjects are numbered 200 and above. Undergraduate
+  // thesis/practice courses also sit there, but the title filter below already
+  // removes the research and field courses that should never be electives.
+  const courseNumber = code => {
+    const match = String(code || '').match(/\b(\d+)/);
+    return match ? Number(match[1]) : 0;
+  };
+  const NON_ELECTIVE_TITLE = /\b(?:THESIS|DISSERTATION|SPECIAL\s+(?:TOPICS?|PROBLEMS?|STUDY|STUDIES|PROJECT)|PRACTICUM|(?:MAJOR\s+)?PRACTICE|INTERNSHIP|SUPERVISED\s+FIELD(?:\s+EXPERIENCE)?|STUDENT\s+TEACHING|SEMINARS?)\b/;
+  const LANGUAGE_PREFIX = /^(?:SPAN|FRCH|JAP|KOR|CHIN|GERM|ITAL|LATIN|RUS|ARAB|THAI|VIET|FIL|WIKA|ENG|ENGL|ENGLISH|BAHASA|MALAY|PORT)\b/;
+
+  function isBlockedElective(code, row, catalog) {
+    const key = normalize(code);
+    if (!key || /^(HK|PE|NSTP)\b/.test(key)) return true;
+    const number = courseNumber(key);
+    // 190/191 are special problems/topics; 198/199 are internship/seminar.
+    if (number >= 200 || [190, 191, 198, 199].includes(number)) return true;
+    const title = String(row?.course?.course_title || row?.course_title || catalog?.[key]?.title || '');
+    if (isGeneralEducation(key, catalog, title)) return true;
+    return NON_ELECTIVE_TITLE.test(title.toUpperCase());
+  }
+
+  const hasCoursePrefix = (code, prefix) => Boolean(prefix)
+    && (code === prefix || code.startsWith(`${prefix} `));
+
+  // Category-level weights keep a priority category's total probability stable
+  // even when it has many fewer live sections than the related pool.
+  function categoryWeightMap(categories) {
+    const active = categories.filter(category => category.codes.length && category.share > 0);
+    const totalShare = active.reduce((sum, category) => sum + category.share, 0) || 1;
+    const totalCodes = active.reduce((sum, category) => sum + category.codes.length, 0) || 1;
+    const weights = new Map();
+    for (const category of active) {
+      const each = (category.share / totalShare) * totalCodes / category.codes.length;
+      for (const code of category.codes) weights.set(code, each);
+    }
+    return {
+      weights,
+      groups: active.map(category => ({
+        key: category.key,
+        share: category.share,
+        codes: category.codes.slice(),
+      })),
+    };
+  }
+
+  // FE order: programme-prefix course, language without prerequisites, other
+  // course without prerequisites, prerequisite already satisfied, unknown data.
+  function feWeightsFor(codes, catalog, primary) {
+    const categories = {
+      primary: [], language: [], noPrereq: [], prereq: [], unknown: [],
+    };
+    for (const code of codes) {
+      if (hasCoursePrefix(code, primary)) { categories.primary.push(code); continue; }
+      const entry = catalog?.[code];
+      const prereqs = Array.isArray(entry?.pre) ? entry.pre : null;
+      if (prereqs && prereqs.length === 0 && LANGUAGE_PREFIX.test(code)) categories.language.push(code);
+      else if (prereqs && prereqs.length === 0) categories.noPrereq.push(code);
+      else if (prereqs && prereqs.length > 0) categories.prereq.push(code);
+      else categories.unknown.push(code);
+    }
+    return categoryWeightMap([
+      { key: 'primary', codes: categories.primary, share: 0.5 },
+      { key: 'language', codes: categories.language, share: 0.2 },
+      { key: 'noPrereq', codes: categories.noPrereq, share: 0.15 },
+      { key: 'prereq', codes: categories.prereq, share: 0.1 },
+      { key: 'unknown', codes: categories.unknown, share: 0.05 },
+    ]);
+  }
+
+  function weightedShuffle(items, rng, weightOf) {
+    return items
+      .map(item => ({ item, key: Math.pow(rng(), 1 / Math.max(1e-6, weightOf(item))) }))
+      .sort((a, b) => b.key - a.key)
+      .map(entry => entry.item);
+  }
+
+  // A 30-code search window must not be filled entirely by one category. Give
+  // each category a proportional quota (at least one live code), then fill the
+  // rest by weight. This is what keeps related FE/MAJ categories reachable when
+  // the degree-prefix pool has many sections.
+  function stratifiedCodes(pool, rng, limit = 30) {
+    const groups = pool?.groups || [];
+    const all = groups.flatMap(group => group.codes);
+    if (all.length <= limit) return shuffle(all, rng);
+    const picked = new Set();
+    let remaining = limit;
+    const totalShare = groups.reduce((sum, group) => sum + group.share, 0) || 1;
+    for (const group of groups) {
+      if (!group.codes.length || remaining <= 0) continue;
+      const quota = Math.min(
+        group.codes.length,
+        Math.max(1, Math.floor(limit * group.share / totalShare)),
+        remaining,
+      );
+      for (const code of shuffle(group.codes, rng).slice(0, quota)) picked.add(code);
+      remaining = limit - picked.size;
+    }
+    if (remaining > 0) {
+      const rest = all.filter(code => !picked.has(code));
+      const order = weightedShuffle(rest, rng, code => pool.weights.get(code) || 1);
+      for (const code of order) {
+        if (picked.size >= limit) break;
+        picked.add(code);
+      }
+    }
+    return [...picked];
+  }
+
+  function livePrefixesFor(classes) {
+    const prefixes = new Set();
+    for (const row of classes || []) {
+      const code = normalize(row.course?.course_code || row.course_code);
+      const prefix = code.split(' ')[0];
+      if (prefix) prefixes.add(prefix);
+    }
+    return prefixes;
+  }
+
+  function titleCategoryPrefixes(title, livePrefixes) {
+    const prefixes = new Set();
+    for (const token of String(title || '').toUpperCase().match(/\b[A-Z]{2,12}\b/g) || []) {
+      if (livePrefixes.has(token)) prefixes.add(token);
+    }
+    return prefixes;
+  }
+
   // Free electives: live courses outside the curriculum whose prerequisites are
   // already satisfied by the assumed passed subjects.
   function electivePool({ classes, catalog, passed, excluded = CURRICULUM_CODES }) {
     const pool = new Map();
     for (const row of classes) {
       const code = normalize(row.course?.course_code || row.course_code);
-      if (!code || excluded.has(code) || GE_SET.has(code)) continue;
-      if (passed.has(code) && !prereqMet(code, catalog, passed)) continue;
+      if (!code || excluded.has(code) || isBlockedElective(code, row, catalog)) continue;
       if (!prereqMet(code, catalog, passed)) continue;
       if (!pool.has(code)) pool.set(code, []);
       pool.get(code).push(row);
@@ -325,14 +457,164 @@
     return [...pool.entries()].map(([code, rows]) => ({ code, rows }));
   }
 
+  function literalCodesForGroup(group) {
+    const codes = [];
+    for (const token of group?.codes || []) {
+      const key = baseCode(token);
+      const alternatives = ALTERNATIVES[key];
+      if (alternatives) { codes.push(...alternatives.map(baseCode)); continue; }
+      if (key === GE_TOKEN || key === ELECTIVE_TOKEN) continue;
+      if (FE_TOKEN.test(key) || MAJ_TOKEN.test(key)) continue;
+      if (!/\d/.test(key) || INVALID_CODES.has(key)) continue;
+      codes.push(baseCode(key));
+    }
+    return codes;
+  }
+
+  function semRank(value) {
+    return /^m/i.test(String(value || '')) ? 3 : Number(value) || 0;
+  }
+
+  function priorCodesFor(entry, groups) {
+    const passed = new Set();
+    const targetRank = semRank(entry.sem);
+    for (const group of groups) {
+      if (!group) continue;
+      if (group.year < entry.year || (group.year === entry.year && semRank(group.sem) < targetRank)) {
+        for (const code of literalCodesForGroup(group)) passed.add(normalize(code));
+      }
+    }
+    return passed;
+  }
+
+  function requiredCodesFor(groups) {
+    const required = new Set();
+    for (const group of groups) {
+      for (const code of literalCodesForGroup(group)) required.add(normalize(code));
+    }
+    return required;
+  }
+
+  function programForEntry(entry) {
+    const code = normalize(entry?.programCode);
+    if (!code) return null;
+    const programs = globalThis.UPLB_PROGRAMS || {};
+    return programs[code]
+      || Object.values(programs).find(program => normalize(program?.code) === code)
+      || null;
+  }
+
+  function addMajorCode(target, value) {
+    const code = baseCode(value);
+    if (!code) return;
+    if (/\d/.test(code)) target.exact.add(code);
+    else target.prefixes.add(code);
+  }
+
+  function majorDatabase(program) {
+    const target = { exact: new Set(), prefixes: new Set(), primary: null };
+    const counts = new Map();
+    for (const row of program?.majorCourses || []) {
+      for (const value of row.allow || []) addMajorCode(target, value);
+      const code = baseCode(row.code);
+      if (code && /\d/.test(code) && !/^(GE|HK|NSTP|FE|MAJ)\b/.test(code)) {
+        const prefix = code.split(' ')[0];
+        if (prefix) {
+          target.prefixes.add(prefix);
+          counts.set(prefix, (counts.get(prefix) || 0) + 1);
+        }
+      }
+    }
+    target.primary = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+    for (const spec of Object.values(program?.specializations || {})) {
+      for (const pool of spec.pools || []) for (const code of pool.courses || []) addMajorCode(target, code);
+      for (const course of spec.courses || []) addMajorCode(target, course.code);
+      for (const course of spec.majorCourses || []) addMajorCode(target, course.code);
+    }
+    return target;
+  }
+
+  function freeElectiveCandidates({ classes, catalog, passed, required }) {
+    const pool = new Set();
+    for (const row of classes || []) {
+      const code = normalize(row.course?.course_code || row.course_code);
+      if (!code || required.has(code) || isBlockedElective(code, row, catalog)) continue;
+      if (!prereqMet(code, catalog, passed)) continue;
+      pool.add(code);
+    }
+    return [...pool];
+  }
+
+  function majorCandidatesFor(slot, { classes, catalog, passed, required, database, livePrefixes }) {
+    const primary = database.primary;
+    // A language or statistics elective has its own allow list; do not dilute
+    // it with the degree's primary prefix.
+    const restrictions = [...(slot.allow || []), ...(slot.options || [])];
+    const languageOnly = restrictions.length > 0
+      && restrictions.every(value => LANGUAGE_PREFIX.test(normalize(value)));
+    const categorySpecific = languageOnly || /\bSTAT(?:ISTICS)?\b/i.test(String(slot.title || ''));
+    const titlePrefixes = titleCategoryPrefixes(slot.title, livePrefixes);
+
+    const exact = new Set();
+    const prefixes = new Set();
+    // Keep the programme's whole major database in play. The degree prefix is
+    // separated into its own high-probability category, while the title/allow
+    // prefixes and the remaining programme prefixes share the related pool.
+    if (!categorySpecific) {
+      for (const code of database.exact) exact.add(code);
+      for (const prefix of database.prefixes) prefixes.add(prefix);
+      // The degree's own prefix is always the highest-priority major category.
+      if (primary) prefixes.add(primary);
+    }
+    for (const value of slot.allow || []) addMajorCode({ exact, prefixes }, value);
+    for (const value of slot.options || []) addMajorCode({ exact, prefixes }, value);
+    for (const prefix of titlePrefixes) prefixes.add(prefix);
+
+    const primaryCodes = [];
+    const relatedCodes = [];
+    const seen = new Set();
+    for (const row of classes || []) {
+      const code = normalize(row.course?.course_code || row.course_code);
+      if (!code || seen.has(code)) continue;
+      if (required.has(code) || isBlockedElective(code, row, catalog)) continue;
+      if (!(exact.has(code) || [...prefixes].some(prefix => hasCoursePrefix(code, prefix)))) continue;
+      if (!prereqMet(code, catalog, passed)) continue;
+      seen.add(code);
+      if (hasCoursePrefix(code, primary)) primaryCodes.push(code);
+      else relatedCodes.push(code);
+    }
+    // Same-prefix majors get the highest probability, but the related category
+    // pool still receives a meaningful share so it is not the only option.
+    return categoryWeightMap([
+      { key: 'primary', codes: primaryCodes, share: 0.65 },
+      { key: 'related', codes: relatedCodes, share: 0.35 },
+    ]);
+  }
+
   function expandSlots(entry) {
     const slots = [];
+    const info = entry?.slotInfo && typeof entry.slotInfo.get === 'function'
+      ? entry.slotInfo
+      : new Map();
     for (const token of entry.codes) {
-      const alternatives = ALTERNATIVES[normalize(token)];
-      if (alternatives) { slots.push({ kind: 'one', options: alternatives }); continue; }
-      if (token === GE_TOKEN) { slots.push({ kind: 'ge' }); continue; }
-      if (token === ELECTIVE_TOKEN) { slots.push({ kind: 'elective' }); continue; }
-      slots.push({ kind: 'one', options: [normalize(token)] });
+      const key = baseCode(token);
+      const alternatives = ALTERNATIVES[key];
+      if (alternatives) { slots.push({ kind: 'one', options: alternatives.map(baseCode) }); continue; }
+      if (key === GE_TOKEN) { slots.push({ kind: 'ge' }); continue; }
+      if (key === ELECTIVE_TOKEN) { slots.push({ kind: 'elective' }); continue; }
+      if (FE_TOKEN.test(key)) { slots.push({ kind: 'freeElective', token: key }); continue; }
+      if (MAJ_TOKEN.test(key)) {
+        const meta = info.get(key) || {};
+        slots.push({
+          kind: 'majorElective',
+          token: key,
+          title: String(meta.title || ''),
+          allow: Array.isArray(meta.allow) ? meta.allow.map(normalize) : [],
+          options: Array.isArray(meta.options) ? meta.options.map(normalize) : [],
+        });
+        continue;
+      }
+      slots.push({ kind: 'one', options: [baseCode(key)] });
     }
     return slots;
   }
@@ -1042,9 +1324,19 @@
     };
   }
 
-  // Local repair: if the chosen leaf has an avoidable overlap, replace one
-  // conflicting subject with another section/alternative that fits everything
-  // else. This keeps the lecture+lab unit's full meeting list in the check.
+  function hasDuplicateCodes(candidate) {
+    if (!Array.isArray(candidate)) return false;
+    const seen = new Set();
+    for (const place of candidate) {
+      if (!place?.code) continue;
+      if (seen.has(place.code)) return true;
+      seen.add(place.code);
+    }
+    return false;
+  }
+
+  // Local repair: replace a duplicate elective pick or an avoidable overlap
+  // with another section/alternative that fits everything else.
   function repairCandidate(candidate, placementsBySubject, rng = Math.random, maxSteps = 24) {
     if (!Array.isArray(candidate) || !candidate.length) return candidate;
     const current = candidate.slice();
@@ -1055,6 +1347,30 @@
       }
     }
     for (let step = 0; step < maxSteps; step++) {
+      // Flexible slots can independently choose the same course. Try a
+      // different candidate for one of them before looking at overlaps.
+      const byCode = new Map();
+      current.forEach((place, index) => {
+        if (!place?.code) return;
+        if (!byCode.has(place.code)) byCode.set(place.code, []);
+        byCode.get(place.code).push(index);
+      });
+      const duplicate = [...byCode.entries()].find(([, indexes]) => indexes.length > 1);
+      if (duplicate) {
+        let changed = false;
+        for (const index of duplicate[1]) {
+          const others = current.filter((place, i) => i !== index && place).flatMap(place => place.meetings);
+          const used = new Set(current.filter((place, i) => i !== index && place).map(place => place.code));
+          const options = shuffle((placementsBySubject.get(String(index)) || []).slice(), rng);
+          const replacement = options.find(place => !used.has(place.code) && fits(place.meetings, others));
+          if (replacement) {
+            current[index] = replacement;
+            changed = true;
+            break;
+          }
+        }
+        if (changed) continue;
+      }
       const clashes = conflicts(current.filter(Boolean).flatMap(place => place.entries)).slice(0, 12);
       if (!clashes.length) return current;
       let changed = false;
@@ -1109,9 +1425,17 @@
       byCourse.get(code).push(row);
     }
     const catalogSafe = catalog || {};
-    const passed = new Set(PASSED_THROUGH_THIRD_YEAR);
-    const pool = electivePool({ classes: scoped, catalog: catalogSafe, passed, excluded });
-    const gePool = GE_ELECTIVES.filter(code => byCourse.has(code));
+    const required = requiredCodesFor(list);
+    const passed = priorCodesFor(entry, list);
+    const program = programForEntry(entry);
+    const database = majorDatabase(program);
+    const pool = electivePool({ classes: scoped, catalog: catalogSafe, passed, excluded: required });
+    const electiveCodes = pool.map(item => item.code);
+    const gePool = GE_ELECTIVES.filter(code => byCourse.has(code) && !required.has(normalize(code)));
+    const fePool = freeElectiveCandidates({ classes: scoped, catalog: catalogSafe, passed, required });
+    const livePrefixes = livePrefixesFor(scoped);
+    const electiveSelection = feWeightsFor(electiveCodes, catalogSafe, database.primary);
+    const feSelection = feWeightsFor(fePool, catalogSafe, database.primary);
     const slots = expandSlots(entry);
     const electiveCount = slots.filter(slot => slot.kind === 'elective').length;
     const geCount = slots.filter(slot => slot.kind === 'ge').length;
@@ -1119,19 +1443,45 @@
     if (!gePool.length && geCount) {
       return { ok: false, reason: 'no-ge', message: 'AMIS has no live section for any GE elective this term.' };
     }
-    if (pool.length < electiveCount) {
+    if (electiveCodes.length < electiveCount) {
       return { ok: false, reason: 'no-electives', message: 'AMIS has too few elective sections this term.' };
     }
 
-    // Resolve each slot into candidate course codes (GE / ELECTIVE are roles).
-    const resolved = slots.map(slot => ({
-      slot,
-      codes: slot.kind === 'ge'
-        ? shuffle(gePool, rng).slice(0, 6)
-        : slot.kind === 'elective'
-          ? shuffle(pool, rng).slice(0, 30).map(item => item.code)
-          : shuffle(slot.options, rng),
-    }));
+    // Resolve each slot into candidate course codes. FE and ELECTIVE use the
+    // degree-prefix/language/no-prerequisite priority order; MAJ uses the
+    // same-prefix major pool first but keeps related categories in play. The
+    // final selection is de-duplicated later.
+    const resolved = slots.map(slot => {
+      if (slot.kind === 'ge') {
+        return { slot, codes: shuffle(gePool, rng).slice(0, 6), weights: null, groups: null };
+      }
+      if (slot.kind === 'elective') {
+        return {
+          slot, codes: stratifiedCodes(electiveSelection, rng),
+          weights: electiveSelection.weights, groups: electiveSelection.groups,
+        };
+      }
+      if (slot.kind === 'freeElective') {
+        return {
+          slot, codes: stratifiedCodes(feSelection, rng),
+          weights: feSelection.weights, groups: feSelection.groups,
+        };
+      }
+      if (slot.kind === 'majorElective') {
+        const major = majorCandidatesFor(slot, {
+          classes: scoped, catalog: catalogSafe, passed, required, database, livePrefixes,
+        });
+        if (major.weights.size) {
+          return { slot, codes: stratifiedCodes(major, rng), weights: major.weights, groups: major.groups };
+        }
+        return {
+          slot, codes: stratifiedCodes(feSelection, rng),
+          weights: feSelection.weights, groups: feSelection.groups,
+        };
+      }
+      return { slot, codes: shuffle(slot.options, rng), weights: null, groups: null };
+    });
+    for (const item of resolved) item.slot.candidates = item.codes;
     // Majors claim slots first, then GE, then HK/NSTP: the restrictive subjects
     // get their pick before the flexible support courses fill the week.
     resolved.sort((a, b) => {
@@ -1141,6 +1491,16 @@
     });
 
     const subjects = resolved.map((item, index) => String(index));
+    const categoryInfoBySubject = new Map();
+    resolved.forEach((item, index) => {
+      if (!item.groups?.length) return;
+      const shareByKey = new Map(item.groups.map(group => [group.key, group.share]));
+      const codeToKey = new Map();
+      for (const group of item.groups) {
+        for (const code of group.codes) codeToKey.set(code, group.key);
+      }
+      categoryInfoBySubject.set(index, { shareByKey, codeToKey });
+    });
     const placementsBySubject = new Map();
     resolved.forEach((item, index) => {
       const options = [];
@@ -1162,7 +1522,7 @@
     // Randomized BFS + DFS over a reshuffled search tree. Every press builds a
     // new tree (random root and child order) and keeps the diverse best leaves.
     const searchResult = engine === 'pairwise'
-      ? randomizedLookaheadSearch({ subjects, placementsBySubject, rng, budgetMs: timeBudgetMs || 3000, topK: 5 })
+      ? randomizedLookaheadSearch({ subjects, placementsBySubject, rng, budgetMs: timeBudgetMs || 3000, topK: 30 })
       : randomizedTreeSearch({
       subjects,
       placementsBySubject,
@@ -1170,19 +1530,61 @@
       strategy,
       maxNodes: fast ? 4000 : 14000,
       timeBudgetMs: timeBudgetMs || (fast ? 400 : 3000),
-      topK: 5,
+      topK: 30,
       allowOverlaps,
       ordering,
     });
     const ranked = searchResult.solutions;
     const method = searchResult.stats.method;
 
-    // Choose randomly among the diverse clean finalists, not only the single
-    // best score, so pressing Create again produces a different usable schedule.
     const cleanRanked = ranked.filter(item => !item.overlapCount && item.sections?.length);
-    const candidatePool = cleanRanked.length ? cleanRanked : ranked;
+    const uniqueClean = cleanRanked.filter(item => !hasDuplicateCodes(item.candidate));
+    const candidatePool = uniqueClean.length ? uniqueClean : (cleanRanked.length ? cleanRanked : ranked);
+
+    // Category-weighted choice among the diverse clean finalists. The share is
+    // applied per category and divided by how many finalists actually offer
+    // that category, so a tiny high-priority pool cannot become the only
+    // option just because its per-code weight is large.
+    const categoryCounts = new Map();
+    for (const item of candidatePool) {
+      for (const [index, info] of categoryInfoBySubject) {
+        const place = item.candidate?.[index];
+        if (!place) continue;
+        const key = info.codeToKey.get(place.code);
+        if (!key) continue;
+        if (!categoryCounts.has(index)) categoryCounts.set(index, new Map());
+        const counts = categoryCounts.get(index);
+        counts.set(key, (counts.get(key) || 0) + 1);
+      }
+    }
+    const candidateWeight = item => {
+      let total = 0;
+      let counted = 0;
+      for (const [index, info] of categoryInfoBySubject) {
+        const place = item.candidate?.[index];
+        if (!place) continue;
+        const key = info.codeToKey.get(place.code);
+        if (!key) continue;
+        const share = info.shareByKey.get(key) || 0;
+        const count = categoryCounts.get(index)?.get(key) || 1;
+        total += share / count;
+        counted += 1;
+      }
+      return counted ? total / counted : 1;
+    };
+    const pickFinalist = items => {
+      const weights = items.map(candidateWeight);
+      const total = weights.reduce((sum, weight) => sum + weight, 0);
+      if (!(total > 0)) return items[Math.floor(rng() * items.length)];
+      let target = rng() * total;
+      for (let index = 0; index < items.length; index++) {
+        target -= weights[index];
+        if (target < 0) return items[index];
+      }
+      return items[items.length - 1];
+    };
     const chosen = candidatePool.length
-      ? candidatePool[Math.floor(rng() * candidatePool.length)]
+      ? pickFinalist(candidatePool)
       : greedyFill(resolved, placementsBySubject, rng);
     if (chosen?.candidate?.length) {
       const repaired = repairCandidate(chosen.candidate, placementsBySubject, rng);
@@ -1210,9 +1612,16 @@
         if (!slot.options.some(code => bestCodes.includes(code))) unplaced.push(slot.options.join(' / '));
       } else if (slot.kind === 'ge') {
         if (slots.filter(item => item.kind === 'ge').length > bestGe.length && !unplaced.includes('GE')) unplaced.push('GE');
-      } else if (!unplaced.includes('ELECTIVE')
-        && slots.filter(item => item.kind === 'elective').length > bestElectives.length) {
-        unplaced.push('ELECTIVE');
+      } else if (slot.kind === 'elective') {
+        if (!unplaced.includes('ELECTIVE')
+          && slots.filter(item => item.kind === 'elective').length > bestElectives.length) {
+          unplaced.push('ELECTIVE');
+        }
+      } else if (slot.kind === 'freeElective' || slot.kind === 'majorElective') {
+        if (!unplaced.includes(slot.token)
+          && !(slot.candidates || []).some(code => bestCodes.includes(code))) {
+          unplaced.push(slot.token);
+        }
       }
     }
     return {
@@ -1246,8 +1655,9 @@
   // With `strict`, returns null when every live section clashes instead of
   // falling back to an overlapping one.
   function pickFittingSection(code, classes, busy, rng = Math.random, { strict = false } = {}) {
+    const wanted = baseCode(code);
     const rows = (classes || []).filter(row =>
-      normalize(row.course?.course_code || row.course_code) === normalize(code));
+      baseCode(row.course?.course_code || row.course_code) === wanted);
     if (!rows.length) return null;
     const choices = shuffle(sectionChoices(rows), rng);
     if (!choices.length) return null;
@@ -1281,20 +1691,28 @@
     if (!courses.length) return [];
     const groups = new Map();
     for (const course of courses) {
-      const courseCode = normalize(course?.code);
+      const courseCode = baseCode(course?.code);
       if (!courseCode || /^\d+$/.test(courseCode) || INVALID_CODES.has(courseCode)) continue;
       const year = Number(course.year) || 0;
       const sem = String(course.sem || '').toLowerCase();
       const key = `${year}-${sem}`;
       if (!groups.has(key)) {
         groups.set(key, {
-          key, year, sem,
+          key, year, sem, programCode: code,
           label: `${year}${year === 1 ? 'st' : year === 2 ? 'nd' : year === 3 ? 'rd' : 'th'} Year — ${SEM_LABEL[sem] || 'Sem'}`,
           codes: [],
+          slotInfo: new Map(),
         });
       }
       const entry = groups.get(key);
       if (!entry.codes.includes(courseCode)) entry.codes.push(courseCode);
+      if (!entry.slotInfo.has(courseCode)) {
+        entry.slotInfo.set(courseCode, {
+          title: String(course.title || ''),
+          allow: Array.isArray(course.allow) ? course.allow : null,
+          options: Array.isArray(course.options) ? course.options : null,
+        });
+      }
     }
     return [...groups.values()].sort((a, b) => (a.year - b.year) || String(a.sem).localeCompare(String(b.sem)));
   }

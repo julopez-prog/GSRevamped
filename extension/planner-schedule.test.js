@@ -26,6 +26,10 @@ const row = (code, section, start, end, day, type = 'LEC') => ({
   term_id: 1262,
   class_dates: [{ date: day, start_time: start, end_time: end }],
 });
+const titledRow = (code, title, section, start, end, day, type = 'LEC') => ({
+  ...row(code, section, start, end, day, type),
+  course: { course_code: code, course_title: title },
+});
 
 // Two non-overlapping sections per course so a valid schedule always exists and
 // randomisation can pick either one.
@@ -352,7 +356,7 @@ assert.strictEqual(empty.ok, false);
 assert.strictEqual(empty.reason, 'no-classes');
 const otherTerm = firstYearClasses.map(row => ({ ...row, term_id: 1261 }));
 const mismatched = planner.buildYearSchedule({ yearKey: '1-1', classes: otherTerm, term: 1262 });
-assert.strictEqual(mismatched.ok, false, 'another semester’s rows are never scheduled');
+assert.strictEqual(mismatched.ok, false, 'another semesterâ€™s rows are never scheduled');
 assert.strictEqual(mismatched.reason, 'no-classes-term');
 const unknown = planner.buildYearSchedule({ yearKey: 'nope', classes: firstYearClasses });
 assert.strictEqual(unknown.ok, false);
@@ -375,7 +379,7 @@ const gappySchedule = planner.scheduleMetrics([
 assert(compactSchedule.score < gappySchedule.score, 'fewer vacant periods score better');
 assert(gappySchedule.vacant > 0 && gappySchedule.score > 0, 'vacant periods are measured');
 
-// 11. Hard window: classes must stay inside 7:00 AM – 7:00 PM.
+// 11. Hard window: classes must stay inside 7:00 AM â€“ 7:00 PM.
 assert.strictEqual(planner.withinWindow([{ days: ['M'], start: 7 * 60, end: 8 * 60 }]), true);
 assert.strictEqual(planner.withinWindow([{ days: ['M'], start: 6 * 60, end: 8 * 60 }]), false);
 assert.strictEqual(planner.withinWindow([{ days: ['M'], start: 18 * 60, end: 20 * 60 }]), false);
@@ -540,5 +544,413 @@ assert(lookahead.stats.cacheSize > 0, 'pairwise comparisons are cached');
 const exported = planner.exportPairCache();
 assert(exported.length > 0, 'the comparison cache can be exported for persistence');
 assert.strictEqual(planner.importPairCache(exported) >= exported.length, true, 'the cache can be re-imported');
+
+// 16b. The shared GE detector is available to the planner, so a GE hidden under
+// a major prefix is never treated as a major elective.
+assert.strictEqual(typeof context.UPLB_IS_GE, 'function', 'the shared GE detector is exported');
+assert(context.UPLB_IS_GE('HIST 1', '') && context.UPLB_IS_GE('PHLO 1', ''),
+  'HIST 1 and PHLO 1 are recognized as GEs');
+
+// 16c. Programme groups carry the MAJ/FE metadata used by the resolver.
+const socioGroups = planner.groupsForProgram('BASOCIO');
+const socioTerm = socioGroups.find(group => group.key === '2-2');
+assert(socioTerm && socioTerm.programCode === 'BASOCIO', 'a programme group carries its programme code');
+assert(socioTerm.slotInfo.get('MAJ 1')?.allow?.includes('ANTH'), 'MAJ slots carry their allow list');
+assert(socioTerm.slotInfo.has('FE 1'), 'FE slots carry slot metadata');
+
+const socioEntry = socioGroups.find(group => group.key === '2-2');
+const socioClasses = [
+  row('AERS 160', 'A', '9:00 AM', '10:00 AM', 'M'),
+  row('SOC 140', 'A', '8:00 AM', '9:00 AM', 'M'),
+  row('PI 10', 'A', '8:00 AM', '9:00 AM', 'T'),
+  row('ANTH 120', 'A', '8:00 AM', '9:00 AM', 'W'),
+  row('HIST 110', 'A', '8:00 AM', '9:00 AM', 'TH'),
+  row('SOC 150', 'A', '8:00 AM', '9:00 AM', 'F'),
+];
+const socioBuilt = planner.buildYearSchedule({
+  yearKey: '2-2', groups: socioGroups, classes: socioClasses,
+  catalog: { 'STAT 166': { pre: [] }, 'SOC 150': { pre: [['STAT 166']] } },
+  term: 1262, rng: lcg(5), timeBudgetMs: 1500,
+});
+assert.strictEqual(socioBuilt.ok, true, socioBuilt.message);
+assert.strictEqual(socioBuilt.partial, false, socioBuilt.unplaced?.join(', '));
+assert(socioBuilt.codes.includes('SOC 140') && socioBuilt.codes.includes('PI 10'),
+  'the required Sociology subjects are placed');
+assert(socioBuilt.codes.some(code => /^(ANTH|HIST|POSC|PSY) \d+$/.test(code)),
+  'the Sociology MAJ slots use the programme allow list');
+assert(socioBuilt.codes.includes('SOC 150'),
+  'the Sociology FE slot unlocks a course whose prerequisite is in an earlier term');
+const socioSectionCodes = socioBuilt.sections.map(section => section.courseCode);
+assert.strictEqual(new Set(socioSectionCodes).size, socioSectionCodes.length,
+  'the Sociology FE and MAJ slots do not duplicate a course');
+
+// 17. FE slots use prior-term prerequisites, not the current term.
+const fePrior = { key: '2-1', year: 2, sem: '1', codes: ['STAT 166'], slotInfo: new Map() };
+const feTarget = {
+  key: '2-2', year: 2, sem: '2', codes: ['SOC 140', 'FE 1'], programCode: 'BASOCIO',
+  slotInfo: new Map([['SOC 140', {}], ['FE 1', {}]]),
+};
+const feCatalog = {
+  'STAT 166': { pre: [] },
+  'SOC 150': { pre: [['STAT 166']] },
+  'SOC 160': { pre: [['SOC 199']] },
+};
+const feClasses = [
+  row('SOC 140', 'A', '8:00 AM', '9:00 AM', 'M'),
+  row('STAT 166', 'A', '8:00 AM', '9:00 AM', 'T'),
+  row('SOC 150', 'A', '8:00 AM', '9:00 AM', 'W'),
+  row('SOC 160', 'A', '8:00 AM', '9:00 AM', 'TH'),
+];
+const feBuilt = planner.buildYearSchedule({
+  yearKey: '2-2', groups: [fePrior, feTarget], classes: feClasses, catalog: feCatalog,
+  term: 1262, rng: lcg(1), timeBudgetMs: 1000,
+});
+assert.strictEqual(feBuilt.ok, true, feBuilt.message);
+assert(feBuilt.codes.includes('SOC 140'), 'the required subject is placed');
+assert(feBuilt.codes.includes('SOC 150'), 'an FE whose prerequisite is from an earlier term is unlocked');
+assert(!feBuilt.codes.includes('SOC 160'), 'an FE whose prerequisite is not in an earlier term is not unlocked');
+
+// 18. MAJ slots search the programme's allow/specialization database.
+const majPrior = { key: '2-1', year: 2, sem: '1', codes: ['STAT 166'], slotInfo: new Map() };
+const majTarget = {
+  key: '3-1', year: 3, sem: '1', codes: ['MAJ 1', 'MAJ 2'], programCode: 'BASOCIO',
+  slotInfo: new Map([
+    ['MAJ 1', { allow: ['ANTH'] }],
+    ['MAJ 2', { allow: ['HIST'] }],
+  ]),
+};
+const majClasses = [
+  row('STAT 166', 'A', '8:00 AM', '9:00 AM', 'M'),
+  row('ANTH 120', 'A', '8:00 AM', '9:00 AM', 'T'),
+  row('HIST 110', 'A', '8:00 AM', '9:00 AM', 'W'),
+];
+const majBuilt = planner.buildYearSchedule({
+  yearKey: '3-1', groups: [majPrior, majTarget], classes: majClasses, catalog: {},
+  term: 1262, rng: lcg(2), timeBudgetMs: 1000,
+});
+assert.strictEqual(majBuilt.ok, true, majBuilt.message);
+assert(majBuilt.codes.includes('ANTH 120'), 'a MAJ slot uses its allowed ANTH database');
+assert(majBuilt.codes.includes('HIST 110'), 'a MAJ slot uses its allowed HIST database');
+
+const socMajorTarget = {
+  key: '3-1', year: 3, sem: '1', codes: ['MAJ 1'], programCode: 'BASOCIO',
+  slotInfo: new Map([['MAJ 1', { allow: ['ANTH'] }]]),
+};
+const socMajorBuilt = planner.buildYearSchedule({
+  yearKey: '3-1', groups: [majPrior, socMajorTarget], classes: [row('SOC 150', 'A', '8:00 AM', '9:00 AM', 'M')],
+  catalog: {}, term: 1262, rng: lcg(6), timeBudgetMs: 1000,
+});
+assert.strictEqual(socMajorBuilt.ok, true, socMajorBuilt.message);
+assert(socMajorBuilt.codes.includes('SOC 150'),
+  'the degree programme primary prefix is part of the MAJ database');
+
+// 18b. Two FE slots must not pick the same subject.
+const feTwoTarget = {
+  key: '2-2', year: 2, sem: '2', codes: ['FE 1', 'FE 2'], programCode: 'BASOCIO',
+  slotInfo: new Map([['FE 1', {}], ['FE 2', {}]]),
+};
+const feTwoClasses = [
+  row('SOC 150', 'A', '8:00 AM', '9:00 AM', 'M'),
+  row('SOC 165', 'A', '9:00 AM', '10:00 AM', 'M'),
+];
+const feTwoBuilt = planner.buildYearSchedule({
+  yearKey: '2-2', groups: [feTwoTarget], classes: feTwoClasses, catalog: {},
+  term: 1262, rng: lcg(4), timeBudgetMs: 1000,
+});
+assert.strictEqual(feTwoBuilt.ok, true, feTwoBuilt.message);
+assert.strictEqual(new Set(feTwoBuilt.codes.filter(code => ['SOC 150', 'SOC 165'].includes(code))).size, 2,
+  'two FE slots choose two different subjects');
+
+// 19. A MAJ slot with no database candidate falls back to the FE rule.
+const fallbackTarget = {
+  key: '3-1', year: 3, sem: '1', codes: ['MAJ 1'], programCode: 'BASOCIO',
+  slotInfo: new Map([['MAJ 1', { allow: ['NOPE'] }]]),
+};
+const fallbackClasses = [
+  row('STAT 166', 'A', '8:00 AM', '9:00 AM', 'M'),
+  row('SOC 150', 'A', '8:00 AM', '9:00 AM', 'T'),
+];
+const fallbackBuilt = planner.buildYearSchedule({
+  yearKey: '3-1', groups: [majPrior, fallbackTarget], classes: fallbackClasses, catalog: feCatalog,
+  term: 1262, rng: lcg(3), timeBudgetMs: 1000,
+});
+assert.strictEqual(fallbackBuilt.ok, true, fallbackBuilt.message);
+assert(fallbackBuilt.codes.includes('SOC 150'), 'a MAJ slot with no database match falls back to an eligible FE');
+
+// 20. FE never picks a GE, a master's subject or a research/field course.
+const feFilterTarget = {
+  key: '2-2', year: 2, sem: '2', codes: ['FE 1'], programCode: 'BASOCIO',
+  slotInfo: new Map([['FE 1', {}]]),
+};
+const feFilterClasses = [
+  titledRow('PHLO 1', '(GE). Understanding Philosophy', 'A', '7:00 AM', '8:00 AM', 'M'),
+  titledRow('HIST 1', 'Philippine History', 'A', '7:00 AM', '8:00 AM', 'T'),
+  titledRow('HNF 221', 'Biochemical Aspects of Human Nutrition', 'A', '7:00 AM', '8:00 AM', 'W'),
+  titledRow('PHLO 191', 'Special Topics', 'A', '7:00 AM', '8:00 AM', 'TH'),
+  titledRow('PHLO 200', 'Undergraduate Thesis', 'A', '7:00 AM', '8:00 AM', 'F'),
+  titledRow('PHLO 190', 'Special Problems', 'A', '7:00 AM', '8:00 AM', 'M'),
+  titledRow('SPAN 10', 'Elementary Spanish I', 'A', '8:00 AM', '9:00 AM', 'M'),
+  titledRow('SOC 150', 'Introduction to Demography', 'A', '8:00 AM', '9:00 AM', 'T'),
+];
+const feFilterCatalog = {
+  'PHLO 1': { title: '(GE). Understanding Philosophy', pre: [] },
+  'HIST 1': { title: 'Philippine History', pre: [] },
+  'HNF 221': { title: 'Biochemical Aspects of Human Nutrition', pre: [] },
+  'PHLO 191': { title: 'Special Topics', pre: [] },
+  'PHLO 200': { title: 'Undergraduate Thesis', pre: [] },
+  'PHLO 190': { title: 'Special Problems', pre: [] },
+  'SPAN 10': { title: 'Elementary Spanish I', pre: [] },
+  'SOC 150': { title: 'Introduction to Demography', pre: [['STAT 166']] },
+};
+const blockedFe = new Set(['PHLO 1', 'HIST 1', 'HNF 221', 'PHLO 191', 'PHLO 200', 'PHLO 190']);
+const allowedFe = new Set(['SPAN 10', 'SOC 150']);
+for (let seed = 1; seed <= 20; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '2-2', groups: [fePrior, feFilterTarget], classes: feFilterClasses,
+    catalog: feFilterCatalog, term: 1262, rng: lcg(seed), timeBudgetMs: 1000,
+  });
+  assert.strictEqual(built.ok, true, built.message);
+  assert(built.codes.some(code => allowedFe.has(code)),
+    'an FE prefers a language or a course unlocked by earlier curriculum terms');
+  for (const code of built.codes) assert(!blockedFe.has(code), `FE must not pick ${code}`);
+}
+
+// 21. MAJ never picks a GE, a master's subject or a research/field course.
+const philoFilterTarget = {
+  key: '3-1', year: 3, sem: '1', codes: ['MAJ 1'], programCode: 'BAPHILO',
+  slotInfo: new Map([['MAJ 1', { allow: ['PHLO'] }]]),
+};
+const philoFilterClasses = [
+  titledRow('PHLO 1', '(GE). Understanding Philosophy', 'A', '7:00 AM', '8:00 AM', 'M'),
+  titledRow('PHLO 11', 'Fundamental Approaches to Philosophy', 'A', '7:00 AM', '8:00 AM', 'T'),
+  titledRow('PHLO 191', 'Special Topics', 'A', '7:00 AM', '8:00 AM', 'W'),
+  titledRow('PHLO 200', 'Undergraduate Thesis', 'A', '7:00 AM', '8:00 AM', 'TH'),
+  titledRow('PHLO 190', 'Special Problems', 'A', '7:00 AM', '8:00 AM', 'F'),
+];
+const blockedMaj = new Set(['PHLO 1', 'PHLO 191', 'PHLO 200', 'PHLO 190']);
+for (let seed = 1; seed <= 10; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '3-1', groups: [majPrior, philoFilterTarget], classes: philoFilterClasses,
+    catalog: feFilterCatalog, term: 1262, rng: lcg(seed), timeBudgetMs: 1000,
+  });
+  assert.strictEqual(built.ok, true, built.message);
+  assert(built.codes.includes('PHLO 11'), 'a live PHLO major elective is picked');
+  for (const code of built.codes) assert(!blockedMaj.has(code), `MAJ must not pick ${code}`);
+}
+
+// 21b. A HIST MAJ slot rejects HIST 1 (a GE) and keeps a real HIST elective.
+const histTarget = {
+  key: '3-1', year: 3, sem: '1', codes: ['MAJ 1'], programCode: 'BASOCIO',
+  slotInfo: new Map([['MAJ 1', { allow: ['HIST'] }]]),
+};
+const histClasses = [
+  titledRow('HIST 1', 'Philippine History', 'A', '7:00 AM', '8:00 AM', 'M'),
+  titledRow('HIST 110', 'The Philippine Presidency', 'A', '8:00 AM', '9:00 AM', 'T'),
+];
+for (let seed = 1; seed <= 20; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '3-1', groups: [majPrior, histTarget], classes: histClasses,
+    catalog: { 'HIST 1': { title: 'Philippine History', pre: [] } },
+    term: 1262, rng: lcg(seed), timeBudgetMs: 1000,
+  });
+  assert.strictEqual(built.ok, true, built.message);
+  assert(built.codes.includes('HIST 110'), 'a real HIST major elective is picked');
+  assert(!built.codes.includes('HIST 1'), 'HIST 1 is a GE, not a MAJ');
+}
+
+// 21c. A language MAJ slot stays inside its language allow list.
+const languageTarget = {
+  key: '3-1', year: 3, sem: '1', codes: ['MAJ 1'], programCode: 'BACOMM',
+  slotInfo: new Map([[
+    'MAJ 1', { title: 'Elective (Foreign Language)', allow: ['FRCH', 'JAP', 'SPAN'] },
+  ]]),
+};
+const languageClasses = [
+  row('COMA 100', 'A', '7:00 AM', '8:00 AM', 'M'),
+  titledRow('SPAN 10', 'Elementary Spanish I', 'A', '8:00 AM', '9:00 AM', 'T'),
+];
+for (let seed = 1; seed <= 20; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '3-1', groups: [majPrior, languageTarget], classes: languageClasses,
+    catalog: { 'SPAN 10': { title: 'Elementary Spanish I', pre: [] } },
+    term: 1262, rng: lcg(seed), timeBudgetMs: 1000,
+  });
+  assert.strictEqual(built.ok, true, built.message);
+  assert(built.codes.includes('SPAN 10'), 'the language MAJ slot picks a language subject');
+  assert(!built.codes.includes('COMA 100'), 'the degree primary prefix does not dilute a language slot');
+}
+
+// 22. A narrow MAJ allow list is broadened to the programme's major database.
+const narrowTarget = {
+  key: '3-1', year: 3, sem: '1', codes: ['MAJ 1'], programCode: 'BASOCIO',
+  slotInfo: new Map([['MAJ 1', { allow: ['ANTH'] }]]),
+};
+const narrowClasses = [
+  row('ANTH 120', 'A', '7:00 AM', '8:00 AM', 'M'),
+  row('SOC 150', 'A', '8:00 AM', '9:00 AM', 'T'),
+];
+const narrowPicked = new Set();
+for (let seed = 1; seed <= 50; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '3-1', groups: [majPrior, narrowTarget], classes: narrowClasses, catalog: {},
+    term: 1262, rng: lcg(seed), timeBudgetMs: 1000,
+  });
+  assert.strictEqual(built.ok, true, built.message);
+  for (const code of built.codes) narrowPicked.add(code);
+}
+assert(narrowPicked.has('ANTH 120'), 'the allow list stays in the MAJ candidate pool');
+assert(narrowPicked.has('SOC 150'), 'the programme database broadens a narrow MAJ allow list');
+
+// 23. A repeated-enrollment suffix such as CHE 200 (2) is dropped for search.
+const cheGroups = planner.groupsForProgram('BSCHE');
+const che41 = cheGroups.find(group => group.key === '4-1');
+const che42 = cheGroups.find(group => group.key === '4-2');
+assert(che41 && che41.codes.includes('CHE 200'), 'CHE 200 is kept in the first thesis term');
+assert(che42 && che42.codes.includes('CHE 200'), 'CHE 200 (2) becomes CHE 200 in the second thesis term');
+assert(!che42.codes.includes('CHE 200 (2)'), 'the parenthesized enrollment suffix is not searched');
+
+const suffixTarget = {
+  key: '4-2', year: 4, sem: '2', codes: ['CHE 200 (2)'], slotInfo: new Map(),
+};
+const suffixBuilt = planner.buildYearSchedule({
+  yearKey: '4-2', groups: [suffixTarget],
+  classes: [row('CHE 200', 'A', '8:00 AM', '9:00 AM', 'M')],
+  catalog: {}, term: 1262, rng: lcg(1), timeBudgetMs: 1000,
+});
+assert.strictEqual(suffixBuilt.ok, true, suffixBuilt.message);
+assert(suffixBuilt.codes.includes('CHE 200'), 'the planner searches the base code, not the suffix');
+
+// 24. A same-prefix MAJ has the highest probability, but the programme's
+// related major database still appears.
+const majorPriorityTarget = {
+  key: '3-1', year: 3, sem: '1', codes: ['MAJ 1'], programCode: 'BSCS',
+  slotInfo: new Map([['MAJ 1', { title: 'Major Elective', allow: [] }]]),
+};
+const majorPriorityClasses = [
+  row('CMSC 165', 'A', '7:00 AM', '8:00 AM', 'M'),
+  row('MATH 100', 'A', '8:00 AM', '9:00 AM', 'T'),
+  row('STAT 100', 'A', '9:00 AM', '10:00 AM', 'W'),
+];
+const majorPriorityCounts = {};
+for (let seed = 1; seed <= 100; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '3-1', groups: [majorPriorityTarget], classes: majorPriorityClasses,
+    catalog: {}, term: 1262, rng: lcg(seed), timeBudgetMs: 500,
+  });
+  const picked = built.codes.find(code => ['CMSC 165', 'MATH 100', 'STAT 100'].includes(code));
+  if (picked) majorPriorityCounts[picked] = (majorPriorityCounts[picked] || 0) + 1;
+}
+assert((majorPriorityCounts['CMSC 165'] || 0) > 40,
+  'the degree-prefix major is the highest-probability pick');
+assert((majorPriorityCounts['MATH 100'] || 0) + (majorPriorityCounts['STAT 100'] || 0) > 10,
+  'related major categories still appear');
+
+// 24b. A large degree-prefix pool must not crowd every related category out of
+// the search window.
+const manyMajorClasses = [];
+for (let index = 0; index < 40; index++) {
+  manyMajorClasses.push(row(`CMSC ${101 + index}`, 'A', '7:00 AM', '8:00 AM', 'M'));
+}
+for (let index = 0; index < 10; index++) {
+  manyMajorClasses.push(row(`MATH ${101 + index}`, 'A', '7:00 AM', '8:00 AM', 'M'));
+  manyMajorClasses.push(row(`STAT ${101 + index}`, 'A', '7:00 AM', '8:00 AM', 'M'));
+}
+let manyPrimary = 0;
+let manyRelated = 0;
+for (let seed = 1; seed <= 100; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '3-1', groups: [majorPriorityTarget], classes: manyMajorClasses,
+    catalog: {}, term: 1262, rng: lcg(seed), timeBudgetMs: 500,
+  });
+  const picked = built.codes[0] || '';
+  if (picked.startsWith('CMSC ')) manyPrimary += 1;
+  else if (picked.startsWith('MATH ') || picked.startsWith('STAT ')) manyRelated += 1;
+}
+assert(manyPrimary > manyRelated, 'the degree prefix still wins when its live pool is large');
+assert(manyRelated > 0, 'related categories still reach the search window');
+
+// 25. BA Sociology MAJ keeps SOC highest, allows PSY/HIST/SOSC, and rejects
+// HIST 1 plus practicum/internship/seminar courses.
+const socioMajorTarget = {
+  key: '3-1', year: 3, sem: '1', codes: ['MAJ 1'], programCode: 'BASOCIO',
+  slotInfo: new Map([['MAJ 1', { title: 'Elective (SOSC)', allow: ['ANTH', 'HIST', 'POSC', 'PSY'] }]]),
+};
+const socioMajorClasses = [
+  titledRow('SOC 165', 'Sociology of Development', 'A', '7:00 AM', '8:00 AM', 'M'),
+  titledRow('HIST 110', 'The Philippine Presidency', 'A', '8:00 AM', '9:00 AM', 'T'),
+  titledRow('SOSC 10', 'Introduction to Social Science', 'A', '9:00 AM', '10:00 AM', 'W'),
+  titledRow('PSY 140', 'Psychology of Learning', 'A', '10:00 AM', '11:00 AM', 'TH'),
+  titledRow('HIST 1', 'Philippine History', 'A', '11:00 AM', '12:00 PM', 'F'),
+  titledRow('SOC 198', 'Internship', 'A', '1:00 PM', '2:00 PM', 'M'),
+  titledRow('SOC 199', 'Undergraduate Seminar', 'A', '2:00 PM', '3:00 PM', 'T'),
+  titledRow('SOC 200A', 'Practicum', 'A', '3:00 PM', '4:00 PM', 'W'),
+];
+const socioMajorCatalog = {
+  'HIST 1': { title: 'Philippine History', pre: [] },
+  'SOC 198': { title: 'Internship', pre: [] },
+  'SOC 199': { title: 'Undergraduate Seminar', pre: [] },
+  'SOC 200A': { title: 'Practicum', pre: [] },
+};
+const socioMajorCounts = {};
+for (let seed = 1; seed <= 200; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '3-1', groups: [socioMajorTarget], classes: socioMajorClasses,
+    catalog: socioMajorCatalog, term: 1262, rng: lcg(seed), timeBudgetMs: 500,
+  });
+  const picked = built.codes.find(code =>
+    ['SOC 165', 'HIST 110', 'SOSC 10', 'PSY 140', 'HIST 1', 'SOC 198', 'SOC 199', 'SOC 200A'].includes(code));
+  if (picked) socioMajorCounts[picked] = (socioMajorCounts[picked] || 0) + 1;
+  for (const blocked of ['HIST 1', 'SOC 198', 'SOC 199', 'SOC 200A']) {
+    assert(!built.codes.includes(blocked), `MAJ must not pick ${blocked}`);
+  }
+}
+assert((socioMajorCounts['SOC 165'] || 0) > 80, 'SOC is the highest-probability BA Sociology MAJ');
+assert(['HIST 110', 'SOSC 10', 'PSY 140'].some(code => (socioMajorCounts[code] || 0) > 0),
+  'related social-science categories still appear');
+
+// 26. FE priority: programme prefix, language without prerequisites, other
+// no-prerequisite subject, then a subject whose prerequisite is already met.
+const fePriorityPrior = { key: '2-1', year: 2, sem: '1', codes: ['CMSC 12'], slotInfo: new Map() };
+const fePriorityTarget = {
+  key: '2-2', year: 2, sem: '2', codes: ['FE 1'], programCode: 'BSCS',
+  slotInfo: new Map([['FE 1', {}]]),
+};
+const fePriorityClasses = [
+  titledRow('CMSC 165', 'Interactive Computer Graphics', 'A', '7:00 AM', '8:00 AM', 'M'),
+  titledRow('SPAN 10', 'Elementary Spanish I', 'A', '8:00 AM', '9:00 AM', 'T'),
+  titledRow('ANTH 10', 'Introduction to Anthropology', 'A', '9:00 AM', '10:00 AM', 'W'),
+  titledRow('MATH 100', 'Mathematics Elective', 'A', '10:00 AM', '11:00 AM', 'TH'),
+  titledRow('SOC 198', 'Internship', 'A', '11:00 AM', '12:00 PM', 'F'),
+  titledRow('SOC 199', 'Undergraduate Seminar', 'A', '1:00 PM', '2:00 PM', 'M'),
+  titledRow('SOC 200A', 'Practicum', 'A', '2:00 PM', '3:00 PM', 'T'),
+];
+const fePriorityCatalog = {
+  'CMSC 12': { pre: [] },
+  'CMSC 165': { pre: [] },
+  'SPAN 10': { pre: [] },
+  'ANTH 10': { pre: [] },
+  'MATH 100': { pre: [['CMSC 12']] },
+  'SOC 198': { title: 'Internship', pre: [] },
+  'SOC 199': { title: 'Undergraduate Seminar', pre: [] },
+  'SOC 200A': { title: 'Practicum', pre: [] },
+};
+const fePriorityCounts = {};
+for (let seed = 1; seed <= 200; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '2-2', groups: [fePriorityPrior, fePriorityTarget], classes: fePriorityClasses,
+    catalog: fePriorityCatalog, term: 1262, rng: lcg(seed), timeBudgetMs: 500,
+  });
+  const picked = built.codes.find(code =>
+    ['CMSC 165', 'SPAN 10', 'ANTH 10', 'MATH 100', 'SOC 198', 'SOC 199', 'SOC 200A'].includes(code));
+  if (picked) fePriorityCounts[picked] = (fePriorityCounts[picked] || 0) + 1;
+  for (const blocked of ['SOC 198', 'SOC 199', 'SOC 200A']) {
+    assert(!built.codes.includes(blocked), `FE must not pick ${blocked}`);
+  }
+}
+assert((fePriorityCounts['CMSC 165'] || 0) > (fePriorityCounts['SPAN 10'] || 0),
+  'the degree-prefix FE is more likely than a language FE');
+assert((fePriorityCounts['SPAN 10'] || 0) > 0 && (fePriorityCounts['ANTH 10'] || 0) > 0
+  && (fePriorityCounts['MATH 100'] || 0) > 0,
+  'language, no-prerequisite and prerequisite-satisfied FEs all remain possible');
 
 console.log('planner-schedule.test.js: curriculum groups, randomisation, GE and free-elective rules pass');

@@ -34,6 +34,7 @@ build_target() {
 
   cp "$SRC_DIR"/tokens.css "$SRC_DIR"/plumbob.svg "$out/"
   cp -r "$SRC_DIR"/fonts "$SRC_DIR"/frames "$out/"
+  cp -r "$SCRIPT_DIR"/media "$out/"
 
   if [ "$target" = "firefox" ]; then
     sed -i "s/} else Promise.resolve().then(() => chrome.runtime.requestUpdateCheck?.()).catch(() => {});/}/" "$out/popup.js"

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Elbi GradeSim",
-  "version": "2.39.0",
+  "version": "2.40.0",
   "description": "Calculate your UPLB GWA from AMIS, check Latin honors standing and plan courses. Grades stay in your browser.",
   "permissions": [
     "storage"
@@ -28,6 +28,18 @@
   "background": {
     "service_worker": "background.js"
   },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "media/drumroll.mp3",
+        "media/heartbeat.mp3",
+        "media/clap.mp3"
+      ],
+      "matches": [
+        "https://room-tba.uplb.tools/*"
+      ]
+    }
+  ],
   "content_scripts": [
     {
       "matches": [

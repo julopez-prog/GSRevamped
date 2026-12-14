@@ -26,7 +26,10 @@ const ROOM_TBA_ORIGIN = 'https://room-tba.uplb.tools';
 const AMIS_CLASS_CACHE_KEY = 'amisInstructors';
 const AMIS_CLASS_META_KEY = 'amisClassMeta';
 const AMIS_CLASS_STATUS_KEY = 'amisClassRefresh';
-const AMIS_PAGE_SIZE = 10000;
+// A normal term is ~13,000 rows. Ask for 20,000 in the first request so most
+// terms fit in one page; if AMIS rejects that size, retry at the old 10,000.
+const AMIS_PAGE_SIZE = 20000;
+const AMIS_FALLBACK_PAGE_SIZE = 10000;
 const AMIS_PAGE_CONCURRENCY = 4;
 const AMIS_REFRESH_REUSE_MS = 3000;
 const AMIS_SESSION_MAX_AGE_MS = 30 * 60 * 1000;
@@ -114,9 +117,9 @@ async function fetchAmisWithTimeout(url, options, outerSignal) {
   }
 }
 
-async function fetchAmisClassPage(term, page, credentials, outerSignal) {
+async function fetchAmisClassPage(term, page, credentials, outerSignal, pageSize = AMIS_PAGE_SIZE) {
   const params = new URLSearchParams({
-    page: String(page), items: String(AMIS_PAGE_SIZE), status: 'Active', by_term_type: 'true',
+    page: String(page), items: String(pageSize), status: 'Active', by_term_type: 'true',
     term_id: String(term), course_code_like: '--', section_like: '--', class_status: '--',
   });
   const headers = { Accept: 'application/json', Authorization: credentials.token.startsWith('Bearer ') ? credentials.token : `Bearer ${credentials.token}` };
@@ -127,7 +130,11 @@ async function fetchAmisClassPage(term, page, credentials, outerSignal) {
     amisSessionVersion += 1;
     throw new Error('Log in to AMIS, then try again.');
   }
-  if (!response.ok) throw new Error('AMIS couldn’t load the classes. Try again.');
+  if (!response.ok) {
+    const error = new Error('AMIS couldn’t load the classes. Try again.');
+    error.status = response.status;
+    throw error;
+  }
   return response.json();
 }
 
@@ -144,35 +151,36 @@ function refreshAmisClasses(term, credentials) {
   const version = amisSessionVersion;
   const promise = (async () => {
     const started = Date.now();
-    await setAmisRefreshStatus({ state: 'refreshing', term, at: started });
-    const first = await fetchAmisClassPage(term, 1, credentials, controller.signal);
-    const envelope = first?.classes;
-    if (!envelope || !Array.isArray(envelope.data)) throw new Error('AMIS returned an unfamiliar class list.');
-    const lastPage = Number(envelope.last_page);
-    if (!Number.isSafeInteger(lastPage) || lastPage < 1 || lastPage > 100) throw new Error('AMIS returned an unfamiliar page count.');
-    const pages = new Array(lastPage);
-    pages[0] = first;
-    // Page 1 is 10,000 rows on a normal term. Fetch the remaining pages in
-    // parallel instead of sleeping 400 ms between each one.
-    for (let start = 2; start <= lastPage; start += AMIS_PAGE_CONCURRENCY) {
-      const batch = [];
-      for (let page = start; page < Math.min(start + AMIS_PAGE_CONCURRENCY, lastPage + 1); page++) {
-        batch.push(fetchAmisClassPage(term, page, credentials, controller.signal)
-          .then(payload => { pages[page - 1] = payload; }));
+    let estimateMs = 5000;
+    try {
+      const previous = await chrome.storage.local.get(AMIS_CLASS_STATUS_KEY);
+      const timing = previous?.[AMIS_CLASS_STATUS_KEY]?.timings;
+      const first = Number(timing?.firstPageMs) || 0;
+      const map = Number(timing?.mapMs) || 0;
+      const save = Number(timing?.saveMs) || 0;
+      const total = Number(timing?.totalMs || previous?.[AMIS_CLASS_STATUS_KEY]?.ms) || 0;
+      const pageSize = Number(timing?.pageSize) || AMIS_PAGE_SIZE;
+      const overlapFactor = pageSize > AMIS_FALLBACK_PAGE_SIZE ? 0.35 : 1;
+      if (first) {
+        // Page 2 now overlaps page 1, so only its transfer cost remains. In
+        // fallback mode the second page is still sequential.
+        estimateMs = Math.max(1500, first + Math.round(first * overlapFactor) + map + save);
+      } else if (total) {
+        estimateMs = total;
       }
-      await Promise.all(batch);
-    }
-    if (version !== amisSessionVersion) throw new Error('Your AMIS session changed. Try again.');
+    } catch { /* keep the 5 second target */ }
+    await setAmisRefreshStatus({ state: 'refreshing', term, at: started, startedAt: started, estimateMs });
+
     const helper = globalThis.GradeSimAmis;
     if (!helper?.offering || !helper?.instructors) throw new Error('The class list helper did not load.');
     const classes = [];
     const names = Object.create(null);
-    for (let index = 0; index < pages.length; index++) {
-      const payload = pages[index];
-      pages[index] = null;
+    let mapMs = 0;
+    const mapPage = payload => {
       const data = payload?.classes?.data;
       if (!Array.isArray(data)) throw new Error('AMIS returned an unfamiliar class list.');
-      // A loop, not push(...spread): a page can hold 10,000 rows and the spread
+      const mapStarted = Date.now();
+      // A loop, not push(...spread): a page can hold 20,000 rows and the spread
       // argument limit is smaller on some engines.
       for (const row of data) classes.push(helper.offering(row));
       const found = helper.instructors(data, term);
@@ -181,17 +189,108 @@ function refreshAmisClasses(term, credentials) {
         if (!existing) { names[key] = values; continue; }
         for (const value of values) if (!existing.includes(value)) existing.push(value);
       }
+      mapMs += Date.now() - mapStarted;
+    };
+
+    // Request a typical term in one page. The speculative page 2 starts at the
+    // same time as page 1, so a two-page term pays for one network round trip
+    // instead of two. If AMIS rejects the larger page size, abort it and retry
+    // at the old 10,000-row size.
+    let pageSize = AMIS_PAGE_SIZE;
+    const secondController = new AbortController();
+    let secondAttempt = fetchAmisClassPage(term, 2, credentials, secondController.signal, pageSize)
+      .then(payload => ({ payload }), error => ({ error }));
+    let first;
+    try {
+      first = await fetchAmisClassPage(term, 1, credentials, controller.signal, pageSize);
+    } catch (error) {
+      if (![400, 413, 422, 500].includes(Number(error?.status))) throw error;
+      secondController.abort();
+      pageSize = AMIS_FALLBACK_PAGE_SIZE;
+      first = await fetchAmisClassPage(term, 1, credentials, controller.signal, pageSize);
+      secondAttempt = null;
     }
+    const firstPageMs = Date.now() - started;
+    const envelope = first?.classes;
+    if (!envelope || !Array.isArray(envelope.data)) throw new Error('AMIS returned an unfamiliar class list.');
+    let lastPage = Number(envelope.last_page);
+    if (!Number.isSafeInteger(lastPage) || lastPage < 1 || lastPage > 100) throw new Error('AMIS returned an unfamiliar page count.');
+    // If AMIS reports a total and a smaller per-page cap than requested, derive
+    // the real page count instead of trusting a possibly clamped last_page.
+    const totalRows = Number(envelope.total);
+    const perPage = Number(envelope.per_page);
+    if (Number.isSafeInteger(totalRows) && totalRows > 0) {
+      const effectivePageSize = perPage > 0 ? perPage : pageSize;
+      lastPage = Math.max(lastPage, Math.ceil(totalRows / effectivePageSize));
+      if (lastPage > 100) throw new Error('AMIS returned an unfamiliar page count.');
+    }
+
+    mapPage(first);
+    const pageTasks = [];
+    if (lastPage >= 2) {
+      if (secondAttempt) {
+        const second = await secondAttempt;
+        if (second.error) throw second.error;
+        mapPage(second.payload);
+      } else {
+        mapPage(await fetchAmisClassPage(term, 2, credentials, controller.signal, pageSize));
+      }
+    } else {
+      secondController.abort();
+    }
+    if (lastPage > 2) {
+      const queue = [];
+      for (let page = 3; page <= lastPage; page++) queue.push(page);
+      const workers = Math.min(AMIS_PAGE_CONCURRENCY, queue.length);
+      for (let worker = 0; worker < workers; worker++) {
+        pageTasks.push((async () => {
+          while (queue.length) {
+            const page = queue.shift();
+            mapPage(await fetchAmisClassPage(term, page, credentials, controller.signal, pageSize));
+          }
+        })());
+      }
+      await Promise.all(pageTasks);
+    }
+    if (version !== amisSessionVersion) throw new Error('Your AMIS session changed. Try again.');
     if (!classes.length) throw new Error('AMIS returned no classes for this term.');
+
     const cache = { term: String(term), fetchedAt: Date.now(), names, classes };
+    const beforeSave = Date.now();
     await chrome.storage.local.set({
       [AMIS_CLASS_CACHE_KEY]: cache,
-      [AMIS_CLASS_META_KEY]: { term: String(term), fetchedAt: cache.fetchedAt, count: classes.length, pages: lastPage },
+      [AMIS_CLASS_META_KEY]: {
+        term: String(term), fetchedAt: cache.fetchedAt, count: classes.length, pages: lastPage,
+        ms: beforeSave - started,
+        timings: { firstPageMs, mapMs, pageSize, totalMs: beforeSave - started },
+      },
     });
-    const result = { ok: true, term, count: classes.length, pages: lastPage, ms: Date.now() - started, source: 'background' };
+    const totalMs = Date.now() - started;
+    const timings = {
+      firstPageMs,
+      mapMs,
+      pageSize,
+      saveMs: totalMs - (beforeSave - started),
+      totalMs,
+    };
+    const result = {
+      ok: true, term, count: classes.length, pages: lastPage, ms: totalMs, timings, source: 'background',
+    };
     amisLastSuccess = { term, at: Date.now(), result };
-    await setAmisRefreshStatus({ state: 'done', term, at: Date.now(), count: classes.length, pages: lastPage, ms: result.ms });
-    try { console.info('[GradeSim] AMIS classes refreshed', { term, count: classes.length, pages: lastPage, ms: result.ms }); } catch { /* optional */ }
+    const overlapFactor = pageSize > AMIS_FALLBACK_PAGE_SIZE ? 0.35 : 1;
+    const nextEstimateMs = Math.max(
+      1500,
+      firstPageMs + Math.round(firstPageMs * overlapFactor) + mapMs + timings.saveMs,
+    );
+    await setAmisRefreshStatus({
+      state: 'done', term, at: Date.now(), count: classes.length, pages: lastPage, ms: totalMs,
+      timings, estimateMs: nextEstimateMs,
+    });
+    try {
+      console.info('[GradeSim] AMIS classes refreshed', {
+        term, count: classes.length, pages: lastPage, pageSize, ms: totalMs, timings,
+      });
+    } catch { /* optional */ }
     return result;
   })().catch(async error => {
     const raw = error?.message || 'AMIS couldn’t be reached. Try again.';

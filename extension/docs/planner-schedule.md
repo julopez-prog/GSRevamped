@@ -47,6 +47,15 @@ cache, the planner waits for the background result so Create a Schedule has
 classes to use. A local sequential fetch remains only as a fallback when the
 service worker cannot be reached.
 
+The background refresh asks for 20,000 rows first, which covers a normal
+~13,000-row term in one request. If AMIS rejects that size, it retries at
+10,000. When a second page is needed it is prefetched at the same time as page
+one, so the two responses overlap instead of adding two network round trips.
+Each page is compacted as soon as it arrives, while the other pages are still
+downloading. The cache, metadata and status are written once at the end, and
+the overlay stops on the class-list storage change, not after another status
+write.
+
 **Create a Schedule** uses the cache immediately. If the cache is older than
 15 minutes, it also starts a silent background refresh after the press. There is
 no status text, toast, or blocking wait; the engine builds from the current
@@ -55,11 +64,21 @@ held back by the refresh.
 
 The explicit **Refresh classes from AMIS** button and the automatic no-cache
 refresh cover the timetable with the same red grid as Apply to AMIS, the
-message `PLEASE WAIT FOR THE CLASSES TO REFRESH`, and a live stopwatch. The
-overlay follows the grid bounds and is removed when the refresh reports
-`done` or `error`. When the refresh finishes, the plan is reconciled with
-AMIS's section links; only the plan's courses are compared, and the plan is
-never rebuilt from scratch.
+message `Please wait, refreshing classes from AMIS`, and a live stopwatch.
+Inside the red block, below the message, is an `AMIS tip:` selected from the
+AMIS 101 (Batch 2025) guidance: the 504 Bad Gateway refresh loop, inactive
+Enlist buttons, keeping the Enlist All tab open, COI timing, backup sections,
+bookmarked-section availability, the two-browser/UP Mail rule, the direct-login
+bookmark, the support form, and the recommended AMIS helpers. The tip advances
+to the next phrase every 3 seconds while the overlay remains open.
+Below the red block is an estimated finish. The first run uses a 5-second
+complexity target (credentials + one parallel page round + O(N) mapping +
+O(N) storage); later runs use the measured `firstPageMs`, `mapMs`, `saveMs`
+and `pages` from `amisClassRefresh.timings` and account for page 2 overlapping
+page 1. The overlay is held for at least five seconds even when the cache
+arrives sooner, then follows the grid bounds and is removed. When the refresh
+finishes, the plan is reconciled with AMIS's section links; only the plan's
+courses are compared, and the plan is never rebuilt from scratch.
 
 The full list is **not** written to AMIS `localStorage`: the compact cache is
 about 7.8 MB, `localStorage` is typically limited to ~5 MB per origin, and it is
@@ -120,6 +139,86 @@ Svelte store does not listen to storage events, so a changed reconcile writes
 the plan and reloads the planner frame once to hydrate it. The same reconcile
 runs after a class refresh, so AMIS's `parent` links win over Room TBA's
 grouping.
+
+## Free and major electives
+
+`FE`, `FE 1..N`, `MAJ` and `MAJ 1..N` are roles, not literal course codes.
+
+- **Assumed passed:** every literal course in a group earlier than the target
+  year/semester. A midyear comes after that year's second semester. GE/elective
+  placeholders are skipped. A prerequisite such as `MATH 28` from `1st Year —
+  2nd Sem` therefore unlocks a course in `2nd Year — 2nd Sem`.
+- **Never electives:** GEs (even when they sit under a major prefix, such as
+  `PHLO 1` or `HIST 1`), master's/doctoral subjects (course number 200 and
+  above), theses/dissertations, special topics, special problems, special
+  studies/projects, practicum, major practice, internship, seminars, supervised
+  field work/student teaching, and HK/PE/NSTP. The GE check uses the shared GE
+  detector, the BSCS GE list and the catalog title, so a GE cannot enter
+  through FE or MAJ.
+- **FE priority:** every live course outside the entire curriculum that passes
+  the exclusion and prerequisite checks is grouped into five categories, in
+  this order: same prefix as the degree programme (with or without a satisfied
+  prerequisite), language without prerequisites, other no-prerequisite
+  subject, prerequisite already satisfied by an earlier curriculum term, and
+  unknown catalog data. The category totals are normalised to 50% / 20% / 15%
+  / 10% / 5% over whichever categories have live sections, so a small
+  programme-prefix pool still beats a large unrelated pool.
+- **MAJ priority:** the degree programme's prefix is the highest-probability
+  category (about 65%), but the related pool still receives about 35%. The
+  related pool comes from the slot's `allow`/`options`, live category tokens in
+  the slot title (`Elective (SOSC)`, `MATH Major Elective`), the programme's
+  specialization pools, and its major database. Courses already listed
+  anywhere in the curriculum are excluded, as are GEs and non-elective titles.
+  A language or statistics slot keeps its own allow list instead of adding the
+  degree prefix. The finalist choice divides each category's share by how many
+  finalists actually offer that category, so a one-code primary pool cannot
+  become the only option. If no major candidate is available, the slot falls
+  back to the FE pool.
+- Duplicate flexible picks are removed by the finalist filter and local repair,
+  so two FE or MAJ slots do not choose the same subject.
+- The curriculum bar shows `FE 1`/`MAJ 1` as labels; Create a Schedule fills
+  them with actual course codes. The generated list displays codes only.
+
+## Reveal and custom schedule
+
+`PREDICT MY NEXT SEMESTER SCHEDULE` is the single reveal button in the planner
+action bar (the duplicate under the curriculum controls was removed). It runs
+the same randomized generator but holds the result behind a three-act
+“Enlistment Vault” stage: obsidian scanlines and spotlight, amber/crimson
+tension palette, fast-to-slow course reels, a 3–2–1 lock-in countdown, pulsing
+heartbeat card, progress bar, and a skip control. It starts before generation,
+so the AMIS wait is part of the show, and remains for at least 5.2 seconds. CSS
+compositor animations keep the stage moving while a synchronous
+`buildYearSchedule` pass is running.
+
+The bundled `media/drumroll.mp3`, `media/heartbeat.mp3` and `media/clap.mp3`
+provide the Act I–III sound bed. They are packaged with the extension in every
+browser build and are only played by the reveal. If autoplay is blocked, the
+visual show is unchanged.
+
+The reveal prompt is preceded by the exact warning `WARNING ! This will be the
+schedule you'll get next semester. This will be your fate and destiny`. The
+reveal card then puts the rendered predicted timetable first, followed by the
+exact headline `CONGRATULATIONS (or not) THIS WILL BE YOUR SCHEDULE FOR AMIS`,
+a clean/chaotic overlap verdict, the course list, and:
+
+- **Download Schedule Image** — a PNG rendered from the generated timetable by
+  `scheduleImageDataUrl`; it downloads only on a real click.
+- **Apply to AMIS** — closes the card and opens the normal overwrite
+  confirmation, red-grid lock, and AMIS automation.
+- **Keep Editing** — returns to the planner with Undo/Redo and the generated
+  schedule already synced.
+
+No `.ics` file is ever downloaded automatically. A reveal that commits through
+the planner-reload path stores a short-lived session payload and reopens after
+the reload. `Create a Schedule` uses the same amber-to-crimson gradient as the
+predict button.
+
+The curriculum dropdown also has **Add your own schedule**. It shows `Input 1`,
+then `Input 2`, and so on; each input is an actual subject code searched through
+the live AMIS subject datalist and validated before it is added. Only the
+subject is needed — GradeSim chooses a fitting section and still places subjects
+even if an overlap remains.
 
 ## Apply validation
 
@@ -205,6 +304,9 @@ from the UPLB programme database in `curriculum.js`:
   SP groups.
 - Every other programme is grouped from its own `majorCourse` year/semester
   data, e.g. `BSMATH` → `1st Year — 1st Sem`, `1st Year — 2nd Sem`, `…`.
+- A repeated enrollment written `CHE 200 (2)` is searched and added as
+  `CHE 200`; the parenthesized number is a curriculum accounting marker, not an
+  AMIS course code.
 
 A new AMIS tab starts on the saved programme default; a reload keeps the tab’s
 session choice. The curriculum dropdown then lists that programme’s groups.

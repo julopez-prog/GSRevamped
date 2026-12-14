@@ -19,6 +19,23 @@
   let classRefreshTimer = null;
   let classRefreshStarted = 0;
   let classRefreshStopTimer = null;
+  let classRefreshFinishTimer = null;
+  let classRefreshEta = null;
+  let classRefreshEstimateMs = 0;
+  let classRefreshTipIndex = -1;
+  let classRefreshTip = null;
+  let classRefreshTipTimer = null;
+  let revealOverlay = null;
+  let revealTimer = null;
+  let revealStatusTimer = null;
+  let revealStarted = 0;
+  let revealSkipped = false;
+  let revealProgressBar = null;
+  let revealStatusLine = null;
+  let revealReel = null;
+  let revealCountdown = null;
+  let revealHeartbeatTimer = null;
+  let revealAudio = null;
   const roots = new WeakMap();
   const connectViews = new Set();
   const disabledHostControls = new Map();
@@ -26,6 +43,29 @@
   let posted = 0;
   const PLAN_KEY = 'room-tba-planner';
   const HISTORY_KEY = 'amisPlannerHistory';
+  const CLASS_REFRESH_MIN_MS = 5000;
+  const CUSTOM_KEY = '__custom__';
+  const CUSTOM_SESSION_KEY = 'gradesimPlannerCustomSubjects';
+  const REVEAL_SESSION_KEY = 'gradesimPendingReveal';
+  const REVEAL_MIN_MS = 5200;
+  const REVEAL_HEADLINE = 'CONGRATULATIONS (or not) THIS WILL BE YOUR SCHEDULE FOR AMIS';
+  const REVEAL_SOUNDS = {
+    drumroll: 'media/drumroll.mp3',
+    heartbeat: 'media/heartbeat.mp3',
+    clap: 'media/clap.mp3',
+  };
+  const AMIS_TIPS = [
+    'Use 1–3 AMIS tabs; log in 5–7 minutes early because 504 Bad Gateway is common.',
+    'If Bad Gateway loops, refresh or hard-refresh until the loading screen appears.',
+    'If Enlist buttons are pale, switch Enrollment pages until they become active.',
+    'After Enlist All, keep the loading tab open and check results in another tab.',
+    'Secure COIs and department consents a week early; prepare two backup sections.',
+    'Check bookmarked sections after the previous batch; lower enrollment means a better chance.',
+    'Use at most two browsers, and log in only your UP Mail account.',
+    'Bookmark api-amis.uplb.edu.ph/api/auth/google to open the dashboard after login.',
+    'AMIS is still under development; report bugs through the AMIS Support GForm.',
+    'Try AMISSU and UPLB AMIS Schedule Extractor to build and export schedules.',
+  ];
   const HISTORY_LIMIT = 50;
   const APPLY_STALE_MS = 3 * 60 * 1000;
   // Create a Schedule is allowed to use a recent cache. Older data is
@@ -78,6 +118,8 @@
   }
 
   const normalizeText = value => String(value || '').trim().replace(/\s+/g, ' ').toUpperCase();
+  // "CHE 200 (2)" is the second enrollment of CHE 200; AMIS only knows CHE 200.
+  const baseTextCode = value => normalizeText(value).replace(/\s*\(\d+\)$/, '').trim();
 
   // Layout helper: the planner script does not share the AMIS content script's
   // helpers, so visibility is defined here too.
@@ -96,16 +138,16 @@
   // "KAS 1 / HIST 1" → both codes; "HK 12 or 13" → "HK 12", "HK 13" (never a
   // bare number such as "13").
   function expandToken(token) {
-    const text = String(token || '').trim();
+    const text = baseTextCode(token);
     if (!text) return [];
     if (text === 'GE' || text === 'ELECTIVE') return [text];
     // HK 13 is not offered, so "HK 12 or 13" means HK 12.
     if (/^HK\s*12\s*(?:or|\/)\s*13$/i.test(text)) return ['HK 12'];
     const parts = text.split(/\s*\/\s*|\s+or\s+/i).map(part => part.trim()).filter(Boolean);
-    if (parts.length <= 1) return [normalizeText(text)];
+    if (parts.length <= 1) return [baseTextCode(text)];
     const prefix = parts[0].split(/\s+/)[0];
     return parts
-      .map(part => (/^\d/.test(part) ? normalizeText(`${prefix} ${part}`) : normalizeText(part)))
+      .map(part => (/^\d/.test(part) ? baseTextCode(`${prefix} ${part}`) : baseTextCode(part)))
       .filter(code => code && !/^\d+$/.test(code) && code !== 'HK 13');
   }
 
@@ -158,6 +200,10 @@
       redo: history.redo.slice(-HISTORY_LIMIT),
       last: history.last,
     };
+    // The planner is reloaded right after Undo/Redo and a unit repair. Write
+    // the history synchronously to this origin so the next page never races
+    // the async chrome.storage write and starts with an empty redo stack.
+    try { globalThis.localStorage?.setItem?.(HISTORY_KEY, JSON.stringify(snapshot)); } catch { /* optional */ }
     historySaveChain = historySaveChain
       .then(() => chrome.storage.local.set?.({ [HISTORY_KEY]: snapshot }))
       .catch(() => { /* history is optional */ });
@@ -295,6 +341,44 @@
       else globalThis.sessionStorage?.removeItem?.(key);
     } catch { /* optional */ }
   };
+
+  function readCustomSubjects() {
+    try {
+      const raw = readSession(CUSTOM_SESSION_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(list)) return [];
+      return [...new Set(list.map(baseTextCode).filter(Boolean))].slice(0, 24);
+    } catch { return []; }
+  }
+
+  function writeCustomSubjects(view) {
+    writeSession(CUSTOM_SESSION_KEY, view?.customSubjects?.length
+      ? JSON.stringify([...new Set(view.customSubjects.map(baseTextCode).filter(Boolean))].slice(0, 24))
+      : '');
+  }
+
+  function customScheduleEntry(view) {
+    return {
+      key: CUSTOM_KEY,
+      year: 1,
+      sem: '1',
+      label: 'Your own schedule',
+      codes: [...(view?.customSubjects || [])],
+      slotInfo: new Map(),
+      programCode: view?.programCode || '',
+    };
+  }
+
+  function curriculumSelection(view, yearKey) {
+    if (yearKey === CUSTOM_KEY) {
+      const entry = customScheduleEntry(view);
+      if (!entry.codes.length) return null;
+      return { groups: [entry], entry };
+    }
+    const groups = view?.curriculumGroups || [];
+    const entry = groups.find(item => item.key === yearKey);
+    return entry ? { groups, entry } : null;
+  }
 
   // Resolve a degree-programme label ("BS Computer Science") to its code.
   function programCodeFor(label) {
@@ -441,37 +525,49 @@
   function rebuildCurriculum(view, { restoreYear = false } = {}) {
     if (!scheduleData || !view?.curriculumSelect) return;
     const groups = view.programCode ? scheduleData.groupsForProgram(view.programCode) : [];
+    const customSubjects = view.customSubjects || [];
     view.curriculumGroups = groups;
     view.curriculumSelect.replaceChildren();
-    if (!groups.length) {
-      const option = document.createElement('option');
-      option.value = '';
-      option.textContent = view.programCode ? 'No curriculum data' : 'Select a program first';
-      view.curriculumSelect.append(option);
-      view.curriculumSelect.disabled = true;
-      view.createScheduleButton.disabled = true;
-      view.curriculumAllButton.disabled = true;
-      view.curriculumCodes.replaceChildren();
-      return;
-    }
-    view.curriculumSelect.disabled = applyLocked();
-    view.createScheduleButton.disabled = applyLocked();
-    view.curriculumAllButton.disabled = applyLocked();
+
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = groups.length
+      ? 'Choose year and semester'
+      : (view.programCode ? 'No curriculum data' : 'Select a program or add your own');
+    view.curriculumSelect.append(placeholder);
     for (const entry of groups) {
       const option = document.createElement('option');
       option.value = entry.key;
       option.textContent = entry.label;
       view.curriculumSelect.append(option);
     }
+    const customOption = document.createElement('option');
+    customOption.value = CUSTOM_KEY;
+    customOption.textContent = 'Add your own schedule';
+    view.curriculumSelect.append(customOption);
+
     // Restore the year/semester only after our own reload; a fresh tab or a
     // normal reload starts on the first group.
     const rememberedYear = restoreYear ? readSession(YEAR_SESSION_KEY) : '';
-    if (!view.curriculumYear && rememberedYear && groups.some(entry => entry.key === rememberedYear)) {
+    const canRestoreCustom = rememberedYear === CUSTOM_KEY && customSubjects.length > 0;
+    if (!view.curriculumYear
+      && (canRestoreCustom || groups.some(entry => entry.key === rememberedYear))) {
       view.curriculumYear = rememberedYear;
     }
-    if (!groups.some(entry => entry.key === view.curriculumYear)) view.curriculumYear = groups[0].key;
+    if (view.curriculumYear !== CUSTOM_KEY
+      && !groups.some(entry => entry.key === view.curriculumYear)) {
+      view.curriculumYear = groups[0]?.key || CUSTOM_KEY;
+    }
     view.curriculumSelect.value = view.curriculumYear;
+    view.curriculumSelect.disabled = applyLocked();
+    const noSelection = !groups.length && !customSubjects.length;
+    const customEmpty = view.curriculumYear === CUSTOM_KEY && !customSubjects.length;
+    view.createScheduleButton.disabled = applyLocked() || noSelection || customEmpty;
+    if (view.topRevealButton) view.topRevealButton.disabled = applyLocked() || noSelection || customEmpty;
+    view.curriculumAllButton.disabled = applyLocked()
+      || view.curriculumYear === CUSTOM_KEY || !groups.length;
     renderCurriculumCodes(view);
+    renderCustomSchedule(view);
   }
 
   // The planner renders its course list in the left sidebar. The picker belongs
@@ -806,7 +902,7 @@
       byCourse.get(code).push(section);
     }
     for (const [code, sections] of byCourse) {
-      const courseRows = rowsByCourse.get(code) || [];
+      const courseRows = withEmbeddedParentRows(rowsByCourse.get(code) || []);
       if (!courseRows.length) continue;
       const names = sectionNamesIn(courseRows);
       const cacheByKey = new Map();
@@ -1467,6 +1563,36 @@
   // this in amis-data.js so the planner, Apply validation and conflict repair
   // cannot drift apart.
   const sectionUnit = value => data.sectionUnit(value);
+  // AMIS often lists only the child (B2C) and embeds the lecture (B) in
+  // `parent`; the class refresh cache can therefore lack a top-level B row.
+  // Expand those parents before comparing the plan with AMIS.
+  function withEmbeddedParentRows(rows) {
+    const list = Array.isArray(rows) ? rows.slice() : [];
+    const seen = new Set(list.map(row => `${normalizeText(row.section)}|${normalizeText(row.type || 'LEC')}`));
+    for (const row of rows || []) {
+      const parent = row?.parent;
+      if (!parent?.section) continue;
+      if (parent.term_id != null && row?.term_id != null
+        && String(parent.term_id) !== String(row.term_id)) continue;
+      const section = normalizeText(parent.section);
+      const type = normalizeText(parent.type || 'LEC');
+      const key = `${section}|${type}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({
+        ...parent,
+        course: row.course || parent.course,
+        course_code: row.course?.course_code || row.course_code,
+        term_id: parent.term_id ?? row.term_id,
+        section: parent.section,
+        type: parent.type || 'LEC',
+        class_dates: Array.isArray(parent.class_dates) ? parent.class_dates : [],
+        facility_id: parent.facility_id || row.facility_id,
+      });
+    }
+    return list;
+  }
+
   function sectionNamesIn(sections) {
     return new Set((sections || [])
       .map(section => normalizeText(section?.section))
@@ -1755,9 +1881,10 @@
   // Clicking a curriculum pill randomly places a fitting section of that subject.
   async function addSubjectToPlan(view, code) {
     if (applyLocked() || !view) return;
-    const courseCode = normalizeText(code);
-    if (!courseCode || courseCode === 'GE' || courseCode === 'ELECTIVE') {
-      view.curriculumStatus.textContent = 'Use Create a Schedule to pick GE and elective subjects.';
+    const courseCode = baseTextCode(code);
+    if (!courseCode || courseCode === 'GE' || courseCode === 'ELECTIVE'
+      || /^FE(?:\s*\d+)?$/.test(courseCode) || /^MAJ(?:\s*\d+)?$/.test(courseCode)) {
+      view.curriculumStatus.textContent = 'Use Create a Schedule to pick GE, FE and MAJ electives.';
       return;
     }
     // The planner's own Add control is the only path that repaints its grid.
@@ -1851,11 +1978,55 @@
 
   // The same red grid as Apply to AMIS, but limited to the timetable and with
   // a live stopwatch while the explicit class refresh runs.
+  function estimateClassRefreshMs() {
+    const hinted = Number(classRefreshState?.estimateMs) || 0;
+    if (hinted > 0) return hinted;
+    const timing = classRefreshState?.timings;
+    if (timing) {
+      const first = Number(timing.firstPageMs) || 0;
+      const map = Number(timing.mapMs) || 0;
+      const save = Number(timing.saveMs) || 0;
+      const pageSize = Number(timing.pageSize) || 20000;
+      const overlapFactor = pageSize > 10000 ? 0.35 : 1;
+      if (first) return Math.max(1500, first + Math.round(first * overlapFactor) + map + save);
+    }
+    // First run: credentials + one parallel page round + mapping + storage.
+    return 5000;
+  }
+
+  function nextAmisTip() {
+    if (!AMIS_TIPS.length) return '';
+    if (AMIS_TIPS.length === 1) return AMIS_TIPS[0];
+    let index = Math.floor(Math.random() * AMIS_TIPS.length);
+    if (index === classRefreshTipIndex) index = (index + 1) % AMIS_TIPS.length;
+    classRefreshTipIndex = index;
+    return AMIS_TIPS[index];
+  }
+
+  function startAmisTipRotation() {
+    if (classRefreshTipTimer) clearInterval(classRefreshTipTimer);
+    classRefreshTipTimer = setInterval(() => {
+      if (!classRefreshTip) return;
+      classRefreshTip.textContent = `AMIS tip: ${nextAmisTip()}`;
+    }, 3000);
+  }
+
   function startClassRefreshOverlay(term = '') {
     classRefreshStarted = Date.now();
+    classRefreshEstimateMs = estimateClassRefreshMs();
     classRefreshOverlayTerm = term == null ? '' : String(term).trim();
     classRefreshGrid = gridContainer();
+    if (classRefreshFinishTimer) {
+      clearTimeout(classRefreshFinishTimer);
+      classRefreshFinishTimer = null;
+    }
     if (classRefreshOverlay) {
+      if (classRefreshStopTimer) clearTimeout(classRefreshStopTimer);
+      classRefreshStopTimer = setTimeout(() => stopClassRefreshOverlay(), 120000);
+      const tip = classRefreshOverlay.querySelector?.('[data-gradesim-class-refresh-tip]');
+      if (tip) tip.textContent = `AMIS tip: ${nextAmisTip()}`;
+      classRefreshTip = tip || null;
+      startAmisTipRotation();
       updateClassRefreshOverlay();
       return;
     }
@@ -1865,32 +2036,74 @@
     overlay.setAttribute('aria-live', 'polite');
     overlay.style.cssText = 'position:fixed;z-index:2147483646;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;pointer-events:all;cursor:wait;background-color:rgba(123,17,19,.28);background-image:linear-gradient(to right,rgba(220,38,38,.5) 1px,transparent 1px),linear-gradient(to bottom,rgba(220,38,38,.5) 1px,transparent 1px);background-size:24px 24px;';
     const message = document.createElement('div');
-    message.textContent = 'PLEASE WAIT FOR THE CLASSES TO REFRESH';
-    message.style.cssText = 'max-width:min(520px,calc(100vw - 48px));padding:18px 24px;border:2px solid #dc2626;border-radius:10px;background:#7b1113;color:#fff;font:800 16px/1.4 system-ui,sans-serif;text-align:center;box-shadow:0 10px 30px #0007;letter-spacing:.02em;';
+    message.setAttribute('data-gradesim-class-refresh-message', 'true');
+    message.style.cssText = 'display:flex;flex-direction:column;gap:8px;max-width:min(560px,calc(100vw - 48px));padding:18px 24px;border:2px solid #dc2626;border-radius:10px;background:#7b1113;color:#fff;font:800 16px/1.4 system-ui,sans-serif;text-align:center;box-shadow:0 10px 30px #0007;letter-spacing:.02em;';
+    const title = document.createElement('div');
+    title.textContent = 'Please wait, refreshing classes from AMIS';
+    const tip = document.createElement('div');
+    tip.setAttribute('data-gradesim-class-refresh-tip', 'true');
+    tip.textContent = `AMIS tip: ${nextAmisTip()}`;
+    tip.style.cssText = 'padding-top:8px;border-top:1px solid #ffffff40;font:600 13px/1.45 system-ui,sans-serif;color:#ffe4e6;letter-spacing:0;';
+    message.append(title, tip);
     const timer = document.createElement('div');
     timer.setAttribute('data-gradesim-class-refresh-timer', 'true');
     timer.textContent = '⏱ 0.0s';
     timer.style.cssText = 'padding:6px 12px;border-radius:999px;background:#fff;color:#7b1113;font:700 13px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;box-shadow:0 2px 8px #0003;';
-    overlay.append(message, timer);
+    const eta = document.createElement('div');
+    eta.setAttribute('data-gradesim-class-refresh-eta', 'true');
+    eta.textContent = `Estimated finish: ~${Math.max(1, Math.ceil(classRefreshEstimateMs / 1000))}s`;
+    eta.style.cssText = 'padding:5px 12px;border-radius:999px;background:#fff1f2;color:#7b1113;font:600 12px/1.2 system-ui,sans-serif;box-shadow:0 2px 8px #0003;';
+    overlay.append(message, timer, eta);
     (document.body || document.documentElement)?.append?.(overlay);
     classRefreshOverlay = overlay;
+    classRefreshEta = eta;
+    classRefreshTip = tip;
+    startAmisTipRotation();
     updateClassRefreshOverlay();
     classRefreshTimer = setInterval(() => {
       updateClassRefreshOverlay();
-      timer.textContent = `⏱ ${((Date.now() - classRefreshStarted) / 1000).toFixed(1)}s`;
+      const elapsed = Date.now() - classRefreshStarted;
+      timer.textContent = `⏱ ${(elapsed / 1000).toFixed(1)}s`;
+      if (classRefreshEta && classRefreshEstimateMs > 0) {
+        const remaining = classRefreshEstimateMs - elapsed;
+        classRefreshEta.textContent = remaining > 0
+          ? `Estimated finish: ~${Math.max(1, Math.ceil(remaining / 1000))}s`
+          : 'Estimated finish: almost done…';
+      }
     }, 100);
     classRefreshStopTimer = setTimeout(() => stopClassRefreshOverlay(), 120000);
   }
 
-  function stopClassRefreshOverlay() {
+  function stopClassRefreshOverlay({ force = false } = {}) {
+    if (!classRefreshOverlay) return;
+    if (!force) {
+      const remaining = classRefreshStarted + CLASS_REFRESH_MIN_MS - Date.now();
+      if (remaining > 0) {
+        if (!classRefreshFinishTimer) {
+          classRefreshFinishTimer = setTimeout(() => {
+            classRefreshFinishTimer = null;
+            stopClassRefreshOverlay({ force: true });
+          }, remaining);
+        }
+        return;
+      }
+    }
+    if (classRefreshFinishTimer) {
+      clearTimeout(classRefreshFinishTimer);
+      classRefreshFinishTimer = null;
+    }
     if (classRefreshTimer) clearInterval(classRefreshTimer);
     if (classRefreshStopTimer) clearTimeout(classRefreshStopTimer);
+    if (classRefreshTipTimer) clearInterval(classRefreshTipTimer);
     classRefreshTimer = null;
     classRefreshStopTimer = null;
+    classRefreshTipTimer = null;
     classRefreshOverlay?.remove?.();
     classRefreshOverlay = null;
     classRefreshOverlayTerm = '';
     classRefreshGrid = null;
+    classRefreshEta = null;
+    classRefreshTip = null;
   }
 
   function gridShowsCode(code) {
@@ -2029,13 +2242,19 @@
 
   // Asked before every generation: keep existing plans and add a tab, or replace
   // everything already in the current tab.
-  function requestCreateSchedule(view, yearKey) {
+  function requestCreateSchedule(view, yearKey, { reveal = false } = {}) {
     if (!view || applyLocked()) return;
     if (view.generating || view.preparing) return;
     if (!yearKey) {
       view.curriculumStatus.textContent = 'Choose a year/semester first.';
       return;
     }
+    if (yearKey === CUSTOM_KEY && !view.customSubjects.length) {
+      view.curriculumStatus.textContent = 'Add at least one subject to your custom schedule first.';
+      renderCustomSchedule(view);
+      return;
+    }
+    if (reveal) primeRevealSound();
     writeSession(YEAR_SESSION_KEY, yearKey);
     if (view.createPrompt && !view.createPrompt.isConnected) view.createPrompt = null;
     if (view.createPrompt) return;
@@ -2049,11 +2268,27 @@
     const title = document.createElement('h2');
     title.className = 'modal-title';
     title.id = `gradesim-create-title-${Date.now()}`;
-    title.textContent = 'Create a schedule';
+    title.textContent = reveal ? 'Predict your next semester schedule' : 'Create a schedule';
     backdrop.setAttribute('aria-labelledby', title.id);
     const body = document.createElement('p');
     body.className = 'modal-body';
-    body.textContent = 'Put the new schedule in a new plan tab, or remove everything already in this tab and replace it?';
+    if (reveal) {
+      const warning = document.createElement('div');
+      warning.className = 'create-warning';
+      const warningTitle = document.createElement('strong');
+      warningTitle.textContent = 'WARNING !';
+      const warningText = document.createElement('div');
+      const emphasis = document.createElement('em');
+      emphasis.textContent = 'schedule';
+      warningText.append(
+        'This will be the ', emphasis,
+        " you'll get next semester. This will be your fate and destiny",
+      );
+      warning.append(warningTitle, warningText);
+      body.append(warning);
+    } else {
+      body.textContent = 'Put the new schedule in a new plan tab, or remove everything already in this tab and replace it?';
+    }
     const actions = document.createElement('div');
     actions.className = 'modal-actions';
 
@@ -2108,7 +2343,7 @@
           return;
         }
         beginCreateHistory();
-        await createYearSchedule(view, yearKey, { planId: created.planId });
+        await createYearSchedule(view, yearKey, { planId: created.planId, reveal });
       } finally {
         await finishCreateHistory();
         view.preparing = false;
@@ -2136,7 +2371,7 @@
           view.curriculumStatus.textContent = 'The plan tab changed while clearing. Try again.';
           return;
         }
-        await createYearSchedule(view, yearKey, { planId: targetPlanId || plannerActivePlanId(view) });
+        await createYearSchedule(view, yearKey, { planId: targetPlanId || plannerActivePlanId(view), reveal });
       } finally {
         await finishCreateHistory();
         view.preparing = false;
@@ -2151,20 +2386,34 @@
 
   // Create a Schedule: build from the AMIS section list, then press the
   // planner's own Add controls so the grid updates exactly like a normal add.
-  async function createYearSchedule(view, yearKey, { planId = null } = {}) {
+  async function createYearSchedule(view, yearKey, { planId = null, reveal = false } = {}) {
     if (applyLocked() || !view || view.generating) return;
+    const selection = curriculumSelection(view, yearKey);
+    if (!selection) {
+      view.curriculumStatus.textContent = yearKey === CUSTOM_KEY
+        ? 'Add at least one subject to your custom schedule first.'
+        : 'Choose a programme and year/semester first.';
+      return;
+    }
+    const { groups, entry } = selection;
     view.generating = true;
     lockPlannerTabs(true);
-    view.curriculumStatus.textContent = 'Building a schedule…';
+    view.curriculumStatus.textContent = reveal ? 'Summoning your schedule…' : 'Building a schedule…';
     markGenerating(true);
-    debugLog('create schedule start', { yearKey, program: view.programCode, method: 'tree', planId: planId || 'active' });
+    if (reveal) startRevealSuspense(view, entry);
+    debugLog('create schedule start', {
+      yearKey, program: view.programCode, method: 'tree', planId: planId || 'active', reveal,
+    });
     try {
       await new Promise(resolve => setTimeout(resolve, 0));
-      const groups = view.curriculumGroups || [];
-      const entry = groups.find(item => item.key === yearKey);
-      if (!entry) {
-        view.curriculumStatus.textContent = 'Choose a programme and year/semester first.';
-        return;
+      if (reveal) {
+        await new Promise(resolve => {
+          if (typeof globalThis.requestAnimationFrame === 'function') {
+            globalThis.requestAnimationFrame(() => globalThis.requestAnimationFrame(resolve));
+          } else {
+            setTimeout(resolve, 32);
+          }
+        });
       }
       // The press is the trigger, not a gate: the plan is built from the cache
       // immediately and a stale list is refreshed silently afterwards.
@@ -2176,11 +2425,35 @@
         debugLog('silent class refresh scheduled', { term, ageMs: cacheAge });
         setTimeout(() => { void silentRefreshClasses(term); }, 0);
       }
-      await createYearScheduleFromData(view, yearKey, entry, groups, { planId });
+      const result = await createYearScheduleFromData(view, yearKey, entry, groups, { planId, reveal });
+      if (!reveal) return;
+      if (!result?.ok) {
+        view.curriculumStatus.textContent = result?.message || 'Could not build a schedule for the reveal.';
+        return;
+      }
+      const payload = {
+        ...result,
+        headline: REVEAL_HEADLINE,
+        at: Date.now(),
+      };
+      writeRevealSession(payload);
+      setRevealStatus('Locking in sections…');
+      const committed = await commitBuiltSchedule(view, entry, result.built, result.missing, result.overlaps, { planId });
+      if (committed?.reloaded) return;
+      await finishRevealSuspense();
+      if (!committed?.ok) {
+        view.curriculumStatus.textContent = committed?.message || 'The schedule was built but could not be shown in the planner.';
+        clearRevealSession();
+        return;
+      }
+      clearRevealSession();
+      showRevealModal(view, payload);
     } catch (error) {
+      clearRevealSession();
       try { console.info('[GradeSim] create schedule failed', error); } catch { /* logging is optional */ }
       view.curriculumStatus.textContent = error?.message || 'Could not create a schedule. Try again.';
     } finally {
+      stopRevealSuspense();
       await finishCreateHistory();
       view.generating = false;
       lockPlannerTabs(false);
@@ -2195,8 +2468,9 @@
     if (!statusEl || !state || state.state === 'refreshing') return false;
     // A previous refresh's result must not overwrite a new request.
     if (requestedAt && Number(state.at || 0) < requestedAt) return false;
+    const took = Number(state.ms);
     statusEl.textContent = state.state === 'done'
-      ? `Updated on this device${state.count ? ` (${state.count} classes)` : ''}.`
+      ? `Updated on this device${state.count ? ` (${state.count} classes)` : ''}${took > 0 ? ` in ${(took / 1000).toFixed(1)}s` : ''}.`
       : (state.error || 'Refresh failed.');
     return true;
   }
@@ -2258,7 +2532,7 @@
   }
 
   // Fallback: build from the AMIS class list and write the plan directly.
-  async function createYearScheduleFromData(view, yearKey, entry, groups, { planId = null } = {}) {
+  async function createYearScheduleFromData(view, yearKey, entry, groups, { planId = null, reveal = false } = {}) {
     const plannerTerm = view.slot?.dataset?.term || cache?.term || null;
     // The initial chrome.storage read may still be in flight on a fast press.
     if (!liveClasses().length && cacheReady) await cacheReady;
@@ -2359,6 +2633,11 @@
       debugLog('schedule notes', { yearKey, missing, overlaps });
       plannerToast(notes.join('. '), 6000);
     }
+    if (reveal) return { ok: true, built, entry, missing, overlaps };
+    return commitBuiltSchedule(view, entry, built, missing, overlaps, { planId });
+  }
+
+  async function commitBuiltSchedule(view, entry, built, missing, overlaps, { planId = null } = {}) {
     await saveGeneratedSchedule(built.sections, entry.label, missing, overlaps);
     savedSchedule = { label: entry.label, sections: built.sections, missing, overlaps };
     renderGeneratedSchedule(view, entry.label, built.sections);
@@ -2371,7 +2650,7 @@
       if (!pressed.unplaced.length) {
         const repaired = await repairPlanConflicts(view, termId);
         if (repaired.fixed) {
-          debugLog('plan repair', { ...repaired, yearKey, termId });
+          debugLog('plan repair', { ...repaired, yearKey: entry.key, termId });
           const planSections = activePlanSections(view).map(section => ({
             ...section,
             schedule: Array.isArray(section.schedule) ? section.schedule.join(', ') : String(section.schedule || ''),
@@ -2388,7 +2667,7 @@
           if (missing.length) note.push(`No live sections: ${summarizeCodes(missing)}`);
           plannerToast(note.join('. '), 5000);
           syncHistoryButtons();
-          return;
+          return { ok: true, reloaded: false };
         }
         view.curriculumStatus.textContent = missing.length
           ? `${pressed.placed} sections added; no live section for ${summarizeCodes(missing)}.`
@@ -2396,7 +2675,7 @@
         // Keep the missing/overlap message on screen instead of replacing it.
         if (!missing.length && overlaps === 0) plannerToast(`Added ${pressed.placed} sections`);
         syncHistoryButtons();
-        return;
+        return { ok: true, reloaded: false };
       }
       debugLog('recommended add incomplete', { placed: pressed.placed, unplaced: pressed.unplaced });
       // Write the same sections into the planner's own plan format and reload
@@ -2413,22 +2692,494 @@
       if (wrote) await finishCreateHistory();
       if (wrote && reloadPlannerForSchedule('press add incomplete')) {
         view.curriculumStatus.textContent = 'Showing your schedule in the planner…';
-        return;
+        return { ok: true, reloaded: true };
       }
       view.curriculumStatus.textContent = `${pressed.placed}/${built.codes.length} added; ${pressed.unplaced.length} written to the plan.`;
       syncHistoryButtons();
-    } else {
-      const raw = writePlannerSections(built.sections, writeOptions);
-      const wrote = persistPlannerPlan(raw);
-      debugLog('plan write', { wrote, bytes: raw?.length || 0, sections: built.sections.length, planId: planId || null, planKeyExists: raw !== null });
-      if (wrote) await finishCreateHistory();
-      if (wrote && reloadPlannerForSchedule('no search box')) {
-        view.curriculumStatus.textContent = 'Showing your schedule in the planner…';
-        return;
-      }
-      view.curriculumStatus.textContent = `${built.codes.length} sections ready — open the planner tab to see them.`;
+      return { ok: wrote, reloaded: false, message: wrote ? '' : 'Could not write the schedule into the planner.' };
     }
-    markGenerating(false);
+    const raw = writePlannerSections(built.sections, writeOptions);
+    const wrote = persistPlannerPlan(raw);
+    debugLog('plan write', { wrote, bytes: raw?.length || 0, sections: built.sections.length, planId: planId || null, planKeyExists: raw !== null });
+    if (wrote) await finishCreateHistory();
+    if (wrote && reloadPlannerForSchedule('no search box')) {
+      view.curriculumStatus.textContent = 'Showing your schedule in the planner…';
+      return { ok: true, reloaded: true };
+    }
+    view.curriculumStatus.textContent = `${built.codes.length} sections ready — open the planner tab to see them.`;
+    return { ok: wrote, reloaded: false, message: wrote ? '' : 'Could not write the schedule into the planner.' };
+  }
+
+  function readRevealSession() {
+    try {
+      const raw = readSession(REVEAL_SESSION_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch { return null; }
+  }
+
+  function writeRevealSession(payload) {
+    try { globalThis.sessionStorage?.setItem?.(REVEAL_SESSION_KEY, JSON.stringify(payload)); } catch { /* optional */ }
+  }
+
+  function clearRevealSession() {
+    writeSession(REVEAL_SESSION_KEY, '');
+  }
+
+  function setRevealStatus(text) {
+    if (revealStatusLine) revealStatusLine.textContent = text;
+  }
+
+  function revealSoundUrl(path) {
+    try { return chrome.runtime.getURL(path); } catch { return path; }
+  }
+
+  function revealSoundBank() {
+    if (revealAudio) return revealAudio;
+    const make = (path, loop = false, volume = 0.45) => {
+      const audio = new Audio(revealSoundUrl(path));
+      audio.preload = 'auto';
+      audio.loop = loop;
+      audio.volume = volume;
+      return audio;
+    };
+    revealAudio = {
+      drumroll: make(REVEAL_SOUNDS.drumroll, true, 0.46),
+      heartbeat: make(REVEAL_SOUNDS.heartbeat, true, 0.38),
+      clap: make(REVEAL_SOUNDS.clap, false, 0.62),
+    };
+    return revealAudio;
+  }
+
+  // Called from the reveal button's user gesture so the later asynchronous
+  // playback is allowed by the browser's autoplay policy.
+  function primeRevealSound() {
+    try {
+      const bank = revealSoundBank();
+      for (const audio of Object.values(bank)) {
+        const volume = audio.volume;
+        audio.volume = 0;
+        const restore = () => {
+          audio.pause();
+          audio.currentTime = 0;
+          audio.volume = volume;
+        };
+        const playback = audio.play();
+        if (playback?.then) playback.then(restore).catch(() => { audio.volume = volume; });
+        else restore();
+      }
+    } catch { /* sound is optional */ }
+  }
+
+  function playRevealSound(name) {
+    try {
+      const audio = revealSoundBank()[name];
+      if (!audio) return;
+      if (!audio.paused) return;
+      audio.currentTime = 0;
+      const playback = audio.play();
+      if (playback?.catch) playback.catch(() => {});
+    } catch { /* sound is optional */ }
+  }
+
+  function stopRevealSound(name) {
+    try {
+      const audio = revealAudio?.[name];
+      if (!audio) return;
+      audio.pause();
+      audio.currentTime = 0;
+    } catch { /* sound is optional */ }
+  }
+
+  function stopRevealSounds() {
+    if (revealHeartbeatTimer) clearTimeout(revealHeartbeatTimer);
+    revealHeartbeatTimer = null;
+    stopRevealSound('drumroll');
+    stopRevealSound('heartbeat');
+  }
+
+  function startRevealSuspense(view, entry) {
+    stopRevealSuspense();
+    revealSkipped = false;
+    revealStarted = Date.now();
+    const overlay = document.createElement('div');
+    overlay.className = 'reveal-stage';
+    overlay.setAttribute('data-gradesim-reveal-stage', 'true');
+    overlay.setAttribute('role', 'status');
+    overlay.setAttribute('aria-live', 'polite');
+    const card = document.createElement('div');
+    card.className = 'reveal-stage__card';
+    const kicker = document.createElement('div');
+    kicker.className = 'reveal-stage__kicker';
+    kicker.textContent = 'GRADESIM ORACLE';
+    const title = document.createElement('div');
+    title.className = 'reveal-stage__title';
+    title.textContent = 'PREDICTING YOUR NEXT SEMESTER';
+    const status = document.createElement('div');
+    status.className = 'reveal-stage__status';
+    status.textContent = 'Calculating your fate…';
+    const reel = document.createElement('div');
+    reel.className = 'reveal-reel';
+    const lines = [];
+    for (let index = 0; index < 3; index++) {
+      const line = document.createElement('div');
+      line.className = 'reveal-reel__line';
+      line.textContent = '…';
+      reel.append(line);
+      lines.push(line);
+    }
+    const countdown = document.createElement('div');
+    countdown.className = 'reveal-countdown';
+    countdown.setAttribute('data-gradesim-reveal-countdown', 'true');
+    const progress = document.createElement('div');
+    progress.className = 'reveal-progress';
+    const bar = document.createElement('span');
+    progress.append(bar);
+    const skip = document.createElement('button');
+    skip.type = 'button';
+    skip.className = 'reveal-stage__skip';
+    skip.textContent = 'Skip the suspense';
+    skip.addEventListener('click', () => {
+      revealSkipped = true;
+      skip.disabled = true;
+      stopRevealSounds();
+      setRevealStatus('Skipping to the reveal…');
+    });
+    card.append(kicker, title, status, reel, countdown, progress, skip);
+    overlay.append(card);
+    (view?.root || document.body || document.documentElement)?.append?.(overlay);
+    revealOverlay = overlay;
+    revealStatusLine = status;
+    revealProgressBar = bar;
+    revealReel = reel;
+    revealCountdown = countdown;
+    const liveCodes = liveSubjectCodes(view);
+    const subjects = (liveCodes.length ? liveCodes : entry?.codes || [])
+      .filter(code => code && !/^(GE|ELECTIVE|FE|MAJ)\b/i.test(code));
+    const statuses = [
+      'Calculating your fate…',
+      'Locking in sections…',
+      'Consulting the AMIS oracle…',
+      'Checking for chaotic overlaps…',
+      'Preparing your AMIS destiny…',
+      'Finalizing your semester…',
+    ];
+    let statusIndex = 0;
+    const spin = () => {
+      const pool = subjects.length ? subjects : ['CMSC 100', 'MATH 27', 'STAT 101', 'HK 12', 'NSTP 1'];
+      for (const line of lines) {
+        line.textContent = pool[Math.floor(Math.random() * pool.length)];
+      }
+      const elapsed = Date.now() - revealStarted;
+      if (revealProgressBar) {
+        revealProgressBar.style.width = `${Math.min(92, Math.max(4, (elapsed / REVEAL_MIN_MS) * 92))}%`;
+      }
+    };
+    const spinLoop = () => {
+      spin();
+      const elapsed = Date.now() - revealStarted;
+      const delay = elapsed < 2200 ? 70 : elapsed < 4000 ? 135 : 250;
+      revealTimer = setTimeout(spinLoop, delay);
+    };
+    spinLoop();
+    revealStatusTimer = setInterval(() => {
+      if (revealSkipped) return;
+      statusIndex = (statusIndex + 1) % statuses.length;
+      setRevealStatus(statuses[statusIndex]);
+    }, 950);
+    playRevealSound('drumroll');
+    revealHeartbeatTimer = setTimeout(() => playRevealSound('heartbeat'), 2000);
+  }
+
+  async function finishRevealSuspense() {
+    if (!revealOverlay) return;
+    if (revealTimer) clearInterval(revealTimer);
+    if (revealStatusTimer) clearInterval(revealStatusTimer);
+    revealTimer = null;
+    revealStatusTimer = null;
+    if (revealProgressBar) revealProgressBar.style.width = '100%';
+    const remaining = Math.max(0, REVEAL_MIN_MS - (Date.now() - revealStarted));
+    if (revealSkipped) {
+      setRevealStatus('Revealing now…');
+      await new Promise(resolve => setTimeout(resolve, 180));
+    } else if (remaining > 0) {
+      const seconds = Math.max(1, Math.min(3, Math.ceil(remaining / 1000)));
+      const lead = Math.max(0, remaining - seconds * 1000);
+      if (lead) await new Promise(resolve => setTimeout(resolve, lead));
+      for (let second = seconds; second >= 1; second--) {
+        if (revealCountdown) revealCountdown.textContent = String(second);
+        setRevealStatus(`Locking in ${second}…`);
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+      if (revealCountdown) revealCountdown.textContent = '0';
+      setRevealStatus('Destiny locked.');
+      await new Promise(resolve => setTimeout(resolve, 250));
+    } else {
+      setRevealStatus('Destiny locked.');
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    revealOverlay?.classList?.add('reveal-stage--climax');
+    await new Promise(resolve => setTimeout(resolve, 180));
+    stopRevealSuspense();
+  }
+
+  function stopRevealSuspense() {
+    stopRevealSounds();
+    if (revealTimer) clearInterval(revealTimer);
+    if (revealStatusTimer) clearInterval(revealStatusTimer);
+    revealTimer = null;
+    revealStatusTimer = null;
+    revealOverlay?.remove?.();
+    revealOverlay = null;
+    revealProgressBar = null;
+    revealStatusLine = null;
+    revealReel = null;
+    revealCountdown = null;
+    revealSkipped = false;
+  }
+
+  function scheduleImageDataUrl(payload) {
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1800;
+      canvas.height = 1180;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return '';
+      ctx.fillStyle = '#fffbeb';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#7b1113';
+      ctx.fillRect(0, 0, canvas.width, 210);
+      ctx.fillStyle = '#fbbf24';
+      ctx.font = '800 18px Arial, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('GRADESIM • SCHEDULE REVEAL', canvas.width / 2, 44);
+      ctx.fillStyle = '#fff';
+      ctx.font = '900 34px Arial, sans-serif';
+      const headline = String(payload.headline || REVEAL_HEADLINE).toUpperCase();
+      const words = headline.split(' ');
+      let line = '';
+      const lines = [];
+      for (const word of words) {
+        const next = line ? `${line} ${word}` : word;
+        if (ctx.measureText(next).width > 1560 && line) { lines.push(line); line = word; }
+        else line = next;
+      }
+      if (line) lines.push(line);
+      lines.slice(0, 2).forEach((text, index) => ctx.fillText(text, canvas.width / 2, 92 + index * 40));
+      ctx.fillStyle = '#fde68a';
+      ctx.font = '700 18px Arial, sans-serif';
+      ctx.fillText(`${payload.entry?.label || 'Your schedule'} • ${payload.built?.codes?.length || 0} subjects`, canvas.width / 2, 182);
+
+      const days = ['M', 'T', 'W', 'TH', 'F', 'S'];
+      const gridX = 90;
+      const gridY = 250;
+      const gridW = 1620;
+      const gridH = 720;
+      const colW = gridW / days.length;
+      const startMinute = 7 * 60;
+      const endMinute = 19 * 60;
+      const rowH = gridH / ((endMinute - startMinute) / 60);
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(gridX, gridY, gridW, gridH);
+      ctx.strokeStyle = '#d6d3d1';
+      ctx.lineWidth = 1;
+      ctx.font = '700 15px Arial, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#7b1113';
+      days.forEach((day, index) => {
+        ctx.fillStyle = index % 2 ? '#fdf2f2' : '#fff7ed';
+        ctx.fillRect(gridX + index * colW, gridY - 40, colW, 40);
+        ctx.fillStyle = '#7b1113';
+        ctx.fillText(day === 'TH' ? 'TH' : day, gridX + index * colW + colW / 2, gridY - 14);
+      });
+      for (let minute = startMinute; minute <= endMinute; minute += 60) {
+        const y = gridY + ((minute - startMinute) / 60) * rowH;
+        ctx.strokeStyle = '#e7e5e4';
+        ctx.beginPath();
+        ctx.moveTo(gridX, y);
+        ctx.lineTo(gridX + gridW, y);
+        ctx.stroke();
+        ctx.fillStyle = '#57534e';
+        ctx.font = '600 13px Arial, sans-serif';
+        ctx.textAlign = 'right';
+        const hour = Math.floor(minute / 60);
+        const label = `${hour % 12 || 12}${hour < 12 ? 'AM' : 'PM'}`;
+        ctx.fillText(label, gridX - 12, y + 5);
+      }
+      days.forEach((day, index) => {
+        ctx.strokeStyle = '#e7e5e4';
+        ctx.beginPath();
+        ctx.moveTo(gridX + index * colW, gridY);
+        ctx.lineTo(gridX + index * colW, gridY + gridH);
+        ctx.stroke();
+      });
+      const palette = ['#0ea5e9', '#16a34a', '#f59e0b', '#8b5cf6', '#dc2626', '#0891b2', '#c026d3', '#65a30d'];
+      const colorOf = code => {
+        let hash = 0;
+        for (const char of String(code)) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+        return palette[hash % palette.length];
+      };
+      const tba = [];
+      for (const section of payload.built?.sections || []) {
+        const code = String(section.courseCode || '').toUpperCase();
+        const text = String(section.schedule || '');
+        const re = /([A-Za-z]+)\s+(\d{1,2}:\d{2}\s*[AP]M)\s*-\s*(\d{1,2}:\d{2}\s*[AP]M)/gi;
+        let match;
+        let drew = false;
+        while ((match = re.exec(text))) {
+          const meetingDays = data?.meetingDays ? data.meetingDays(match[1]) : match[1].toUpperCase().match(/TH|SU|M|T|W|F|S/g) || [];
+          const start = data?.minutes ? data.minutes(match[2]) : null;
+          const end = data?.minutes ? data.minutes(match[3]) : null;
+          if (start == null || end == null || end <= start) continue;
+          for (const day of meetingDays) {
+            const index = days.indexOf(day);
+            if (index < 0) continue;
+            const x = gridX + index * colW + 4;
+            const y = gridY + ((start - startMinute) / 60) * rowH + 3;
+            const h = Math.max(22, ((end - start) / 60) * rowH - 6);
+            ctx.fillStyle = colorOf(code);
+            ctx.fillRect(x, y, colW - 8, h);
+            ctx.fillStyle = '#fff';
+            ctx.textAlign = 'left';
+            ctx.font = '800 15px Arial, sans-serif';
+            ctx.fillText(code, x + 6, y + 18);
+            ctx.font = '600 12px Arial, sans-serif';
+            ctx.fillText(`${section.section || ''} ${match[2]}-${match[3]}`.trim(), x + 6, y + 35);
+            drew = true;
+          }
+        }
+        if (!drew) tba.push(`${code} ${section.section || ''}`.trim());
+      }
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#57534e';
+      ctx.font = '600 15px Arial, sans-serif';
+      const tbaText = tba.length ? `TBA / unscheduled: ${tba.slice(0, 8).join(', ')}` : 'Generated by GradeSim. Verify final sections in AMIS.';
+      ctx.fillText(tbaText, gridX, gridY + gridH + 40);
+      ctx.fillStyle = '#7b1113';
+      ctx.font = '800 14px Arial, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText('gradesim.uplb.tools', gridX + gridW, gridY + gridH + 40);
+      return canvas.toDataURL('image/png');
+    } catch { return ''; }
+  }
+
+  function closeRevealModal(view) {
+    if (!view?.revealModal) return;
+    view.revealModal.remove?.();
+    view.revealModal = null;
+    try { view.topRevealButton?.focus?.(); } catch { /* optional */ }
+  }
+
+  function showRevealModal(view, payload) {
+    if (!view || !payload) return;
+    playRevealSound('clap');
+    closeRevealModal(view);
+    const backdrop = document.createElement('div');
+    backdrop.className = 'reveal-backdrop';
+    backdrop.setAttribute('data-gradesim-reveal-modal', 'true');
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    const card = document.createElement('div');
+    card.className = 'reveal-card';
+    const kicker = document.createElement('div');
+    kicker.className = 'reveal-kicker';
+    kicker.textContent = 'THE ORACLE HAS SPOKEN';
+    const headline = document.createElement('h2');
+    headline.className = 'reveal-headline';
+    headline.textContent = String(payload.headline || REVEAL_HEADLINE);
+    const warning = document.createElement('div');
+    warning.className = 'reveal-warning';
+    const warningTitle = document.createElement('strong');
+    warningTitle.textContent = 'WARNING !';
+    const warningText = document.createElement('div');
+    const emphasis = document.createElement('em');
+    emphasis.textContent = 'schedule';
+    warningText.append(
+      'This will be the ', emphasis,
+      " you'll get next semester. This will be your fate and destiny",
+    );
+    warning.append(warningTitle, warningText);
+    const scheduleFigure = document.createElement('img');
+    scheduleFigure.className = 'reveal-schedule-image';
+    scheduleFigure.alt = 'Predicted schedule timetable';
+    scheduleFigure.hidden = true;
+    const verdict = document.createElement('div');
+    const overlaps = Number(payload.built?.overlaps) || 0;
+    verdict.className = `reveal-verdict ${overlaps ? 'reveal-verdict--chaos' : 'reveal-verdict--clean'}`;
+    verdict.textContent = overlaps
+      ? `⚠ CHAOTIC FIT: ${overlaps} block${overlaps === 1 ? '' : 's'} landed on top of another. You can still tweak or undo.`
+      : '✨ CLEAN FIT: no overlapping blocks. The oracle has been kind.';
+    const preview = document.createElement('div');
+    preview.className = 'reveal-grid-preview';
+    const seen = new Set();
+    for (const section of payload.built?.sections || []) {
+      const key = `${section.courseCode}|${section.section}`;
+      if (!section.courseCode || seen.has(key)) continue;
+      seen.add(key);
+      const item = document.createElement('div');
+      item.className = 'reveal-course';
+      const strong = document.createElement('strong');
+      strong.textContent = section.courseCode;
+      const detail = document.createElement('span');
+      detail.textContent = `${section.section || ''}${section.schedule ? ` · ${section.schedule}` : ''}`;
+      item.append(strong, detail);
+      preview.append(item);
+    }
+    const actions = document.createElement('div');
+    actions.className = 'reveal-actions';
+    const download = document.createElement('a');
+    download.className = 'reveal-btn reveal-btn--download';
+    download.setAttribute('download', 'gradesim-schedule.png');
+    download.setAttribute('aria-disabled', 'true');
+    download.textContent = 'Download Schedule Image';
+    download.addEventListener('click', event => {
+      if (!download.getAttribute('href')) event.preventDefault();
+    });
+    const apply = document.createElement('button');
+    apply.type = 'button';
+    apply.className = 'reveal-btn reveal-btn--apply';
+    apply.textContent = 'Apply to AMIS';
+    apply.addEventListener('click', () => {
+      closeRevealModal(view);
+      view.applyButton?.click?.();
+    });
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'reveal-btn reveal-btn--ghost';
+    close.textContent = 'Keep Editing';
+    close.addEventListener('click', () => closeRevealModal(view));
+    actions.append(download, apply, close);
+    card.append(kicker, headline, warning, scheduleFigure, verdict, preview, actions);
+    backdrop.append(card);
+    backdrop.addEventListener('click', event => { if (event.target === backdrop) closeRevealModal(view); });
+    backdrop.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { event.preventDefault(); closeRevealModal(view); }
+    });
+    view.root.append(backdrop);
+    view.revealModal = backdrop;
+    setTimeout(() => {
+      if (!view.revealModal) return;
+      const dataUrl = scheduleImageDataUrl(payload);
+      if (!dataUrl) return;
+      scheduleFigure.src = dataUrl;
+      scheduleFigure.hidden = false;
+      download.href = dataUrl;
+      download.removeAttribute('aria-disabled');
+    }, 80);
+    try { download.focus(); } catch { /* optional */ }
+  }
+
+  function showPendingReveal(view) {
+    if (!view || view.revealModal) return;
+    const payload = readRevealSession();
+    if (!payload) return;
+    if (!payload.at || Date.now() - Number(payload.at) > 10 * 60 * 1000) {
+      clearRevealSession();
+      return;
+    }
+    clearRevealSession();
+    setTimeout(() => { if (!view.revealModal) showRevealModal(view, payload); }, 700);
   }
 
   // Test every curriculum group in the UPLB database against the live class list.
@@ -2690,9 +3441,132 @@
     }
   }
 
+  function liveSubjectCodes(view) {
+    const term = view?.slot?.dataset?.term || cache?.term || null;
+    const codes = new Set();
+    for (const row of classesForTerm(term)) {
+      const code = normalizeText(row.course?.course_code || row.course_code);
+      if (code) codes.add(code);
+    }
+    return [...codes].sort();
+  }
+
+  function renderCustomSchedule(view) {
+    if (!view?.customSchedule) return;
+    const active = view.curriculumYear === CUSTOM_KEY;
+    view.customSchedule.hidden = !active;
+    if (!active) return;
+    const codes = liveSubjectCodes(view);
+    view.customDatalist.replaceChildren();
+    for (const code of codes) {
+      const option = document.createElement('option');
+      option.value = code;
+      view.customDatalist.append(option);
+    }
+    if (!view.customRows.childElementCount) resetCustomRows(view, false);
+    if (!codes.length) {
+      view.customStatus.textContent = 'Refresh classes from AMIS to search the live subject list.';
+    } else if (!view.customStatus.textContent) {
+      view.customStatus.textContent = 'Type a subject code; GradeSim will pick its section randomly.';
+    }
+    view.curriculumAllButton.disabled = true;
+    view.createScheduleButton.disabled = applyLocked() || !view.customSubjects.length;
+    if (view.topRevealButton) view.topRevealButton.disabled = applyLocked() || !view.customSubjects.length;
+  }
+
+  function resetCustomRows(view, focus = true) {
+    if (!view?.customRows) return;
+    view.customRows.replaceChildren();
+    view.customSubjects.forEach((code, index) => {
+      const row = document.createElement('div');
+      row.className = 'curriculum-custom__row';
+      const label = document.createElement('label');
+      label.textContent = `Input ${index + 1}`;
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.value = code;
+      input.disabled = true;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.textContent = 'Remove';
+      remove.addEventListener('click', () => {
+        view.customSubjects.splice(index, 1);
+        writeCustomSubjects(view);
+        resetCustomRows(view);
+        renderCurriculumCodes(view);
+        view.customStatus.textContent = `Removed ${code}.`;
+        syncLockState();
+      });
+      row.append(label, input, remove);
+      view.customRows.append(row);
+    });
+    const row = document.createElement('div');
+    row.className = 'curriculum-custom__row';
+    const label = document.createElement('label');
+    label.textContent = `Input ${view.customSubjects.length + 1}`;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = 'e.g. CMSC 100';
+    input.setAttribute('list', view.customDatalist.id);
+    input.autocomplete = 'off';
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.textContent = 'Add';
+    const submit = () => addCustomSubject(view, input.value);
+    add.addEventListener('click', submit);
+    input.addEventListener('keydown', event => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      submit();
+    });
+    row.append(label, input, add);
+    view.customRows.append(row);
+    if (focus) {
+      try { input.focus(); } catch { /* optional */ }
+    }
+  }
+
+  function addCustomSubject(view, value) {
+    const code = baseTextCode(value);
+    if (!code) return;
+    if (view.customSubjects.includes(code)) {
+      view.customStatus.textContent = `${code} is already in your custom schedule.`;
+      return;
+    }
+    if (view.customSubjects.length >= 24) {
+      view.customStatus.textContent = 'Custom schedules are limited to 24 subjects.';
+      return;
+    }
+    const codes = liveSubjectCodes(view);
+    if (!codes.length) {
+      view.customStatus.textContent = 'Refresh classes from AMIS first.';
+      return;
+    }
+    if (!codes.includes(code)) {
+      view.customStatus.textContent = `No live section for ${code} this term.`;
+      return;
+    }
+    view.customSubjects.push(code);
+    writeCustomSubjects(view);
+    clearGeneratedSchedule(view);
+    resetCustomRows(view);
+    renderCurriculumCodes(view);
+    view.customStatus.textContent = `Added ${code}. Input ${view.customSubjects.length + 1} is ready.`;
+    syncLockState();
+  }
+
   function renderCurriculumCodes(view) {
     if (!view?.curriculumCodes) return;
     view.curriculumCodes.replaceChildren();
+    if (view.curriculumYear === CUSTOM_KEY) {
+      for (const code of view.customSubjects || []) {
+        const chip = document.createElement('span');
+        chip.className = 'curriculum-chip';
+        chip.textContent = code;
+        view.curriculumCodes.append(chip);
+      }
+      return;
+    }
     const groups = Array.isArray(view.curriculumGroups) ? view.curriculumGroups : [];
     const entry = groups.find(item => item.key === view.curriculumYear);
     const tokens = view.showAllSubjects
@@ -2700,10 +3574,13 @@
       : (entry?.codes || []);
     const codes = tokens.flatMap(expandToken).filter(code => code && !/^\d+$/.test(code));
     for (const code of [...new Set(codes)]) {
-      // GE / ELECTIVE are roles, not subjects: Create a Schedule fills them.
-      const chip = document.createElement(code === 'GE' || code === 'ELECTIVE' ? 'span' : 'button');
+      // GE / ELECTIVE / FE / MAJ are roles, not subjects: Create fills them.
+      const role = code === 'GE' || code === 'ELECTIVE'
+        || /^FE(?:\s*\d+)?$/.test(code) || /^MAJ(?:\s*\d+)?$/.test(code);
+      const chip = document.createElement(role ? 'span' : 'button');
       chip.className = 'curriculum-chip';
       chip.textContent = code;
+      if (role) chip.title = 'Filled by Create a Schedule';
       if (chip.tagName === 'BUTTON') {
         chip.type = 'button';
         chip.setAttribute('data-gradesim-subject', code);
@@ -2736,28 +3613,54 @@
     }
   }, true);
 
+  function applySavedHistory(saved) {
+    if (!saved || typeof saved !== 'object') return false;
+    history.undo = Array.isArray(saved.undo) ? saved.undo.slice(-HISTORY_LIMIT) : [];
+    history.redo = Array.isArray(saved.redo) ? saved.redo.slice(-HISTORY_LIMIT) : [];
+    history.last = typeof saved.last === 'string' ? saved.last : null;
+    history.ready = Boolean(saved.last);
+    return true;
+  }
+
   try {
-    const loaded = chrome.storage.local.get?.(HISTORY_KEY);
-    if (loaded?.then) {
-      loaded.then(value => {
-        const saved = value?.[HISTORY_KEY];
-        if (saved) {
-          history.undo = Array.isArray(saved.undo) ? saved.undo.slice(-HISTORY_LIMIT) : [];
-          history.redo = Array.isArray(saved.redo) ? saved.redo.slice(-HISTORY_LIMIT) : [];
-          history.last = typeof saved.last === 'string' ? saved.last : null;
-          history.ready = Boolean(saved.last);
-        }
+    let localSaved = null;
+    try {
+      const raw = globalThis.localStorage?.getItem?.(HISTORY_KEY);
+      if (raw) localSaved = JSON.parse(raw);
+    } catch { /* fall back to extension storage */ }
+    if (applySavedHistory(localSaved)) {
+      history.loaded = true;
+      syncHistoryButtons();
+    } else {
+      const loaded = chrome.storage.local.get?.(HISTORY_KEY);
+      if (loaded?.then) {
+        loaded.then(value => {
+          const saved = value?.[HISTORY_KEY];
+          applySavedHistory(saved);
+          history.loaded = true;
+          if (!saved) {
+            history.last = readPlan();
+            history.ready = true;
+            saveHistory();
+          }
+          syncHistoryButtons();
+        }).catch(() => { history.loaded = true; });
+      } else {
         history.loaded = true;
-        if (!saved) {
-          history.last = readPlan();
-          history.ready = true;
-          saveHistory();
-        }
-        syncHistoryButtons();
-      }).catch(() => { history.loaded = true; });
+        history.last = readPlan();
+        history.ready = true;
+        saveHistory();
+      }
     }
   } catch { /* History is optional. */ }
-
+  try {
+    globalThis.gradeSimHistoryInfo = () => ({
+      undo: history.undo.slice(),
+      redo: history.redo.slice(),
+      last: history.last,
+      loaded: history.loaded,
+    });
+  } catch { /* optional */ }
 
   function groupPlannedSections(rawSections) {
     const byCourse = new Map();
@@ -2962,9 +3865,15 @@
       if (view.createScheduleButton) {
         // Curriculum generation is unavailable while an apply run owns AMIS.
         const hasGroups = Array.isArray(view.curriculumGroups) && view.curriculumGroups.length > 0;
-        const curriculumDisabled = locked || !scheduleData || !hasGroups || Boolean(view.generating || view.preparing);
-        view.createScheduleButton.disabled = curriculumDisabled;
-        view.curriculumAllButton.disabled = curriculumDisabled;
+        const hasCustom = (view.customSubjects?.length || 0) > 0;
+        const customEmpty = view.curriculumYear === CUSTOM_KEY && !hasCustom;
+        const curriculumDisabled = locked || !scheduleData || (!hasGroups && !hasCustom)
+          || Boolean(view.generating || view.preparing);
+        view.createScheduleButton.disabled = curriculumDisabled || customEmpty;
+        if (view.topRevealButton) {
+          view.topRevealButton.disabled = curriculumDisabled || customEmpty;
+        }
+        view.curriculumAllButton.disabled = curriculumDisabled || view.curriculumYear === CUSTOM_KEY;
         view.curriculumSelect.disabled = curriculumDisabled;
       }
     }
@@ -2990,7 +3899,7 @@
       const root = slot.attachShadow({ mode: 'closed' }); roots.set(slot, root);
 
       const style = document.createElement('style');
-      style.textContent = `:host{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;width:100%;box-sizing:border-box}.bar-left,.bar-right{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px}.bar-right{margin-left:auto}.refresh-btn{font:inherit;color:inherit;background:transparent;border:1px solid currentColor;border-radius:6px;padding:6px 10px;cursor:pointer}.refresh-btn:disabled{opacity:.55;cursor:not-allowed}.apply-btn{font:inherit;font-size:15px;font-weight:750;color:#fff;background:linear-gradient(135deg,#991b1b,#7b1113);border:1px solid #5c0c0e;border-radius:8px;padding:10px 20px;min-height:42px;cursor:pointer;box-shadow:0 3px 8px rgba(92,12,14,.32)}.apply-btn:hover:not(:disabled){background:#991b1b;box-shadow:0 4px 10px rgba(92,12,14,.38)}.apply-btn:active:not(:disabled){background:#5c0c0e}.apply-btn:disabled{opacity:.55;cursor:not-allowed;box-shadow:none}.refresh-btn:focus-visible,.apply-btn:focus-visible,.modal-btn:focus-visible{outline:3px solid #bd8618;outline-offset:2px}.history-btn{font:inherit;font-size:12px;font-weight:650;color:#44403c;background:#fff;border:1px solid #d6d3d1;border-radius:6px;padding:6px 10px;cursor:pointer;white-space:nowrap}.history-btn:hover:not(:disabled){background:#f5f5f4;border-color:#a8a29e}.history-btn:disabled{opacity:.45;cursor:not-allowed}.history-btn:focus-visible{outline:3px solid #bd8618;outline-offset:2px}.curriculum-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;width:100%;margin-top:6px;padding:8px 10px;border:1px solid #e7e5e4;border-radius:8px;background:#fafaf9}.curriculum-label{font-size:12px;font-weight:700;color:#57534e;text-transform:uppercase;letter-spacing:.04em}.curriculum-select{font:inherit;font-size:12px;padding:5px 8px;border:1px solid #d6d3d1;border-radius:6px;background:#fff;color:#292524}.curriculum-btn{font:inherit;font-size:12px;font-weight:650;color:#7b1113;background:#fff;border:1px solid #c9a9a9;border-radius:6px;padding:5px 10px;cursor:pointer;white-space:nowrap}.curriculum-btn:hover:not(:disabled){background:#fdf2f2}.curriculum-btn:disabled{opacity:.5;cursor:not-allowed}.curriculum-codes{display:flex;flex-wrap:wrap;gap:4px;width:100%}.curriculum-chip{font-size:11px;font-weight:650;color:#44403c;background:#fff;border:1px solid #d6d3d1;border-radius:999px;padding:2px 8px;white-space:nowrap}.curriculum-status{font-size:11px;font-weight:600;color:#166534;margin-left:auto}.apply-notice{font-size:12px;font-weight:600;color:#166534;background:#dcfce7;border:1px solid #86efac;border-radius:6px;padding:4px 10px}.apply-notice--error{color:#991b1b;background:#fef2f2;border-color:#dc2626}.modal-backdrop{position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px}.modal-card{max-width:440px;width:100%;background:#fff;color:#292524;border:1px solid #d6d3d1;border-radius:10px;padding:20px;box-shadow:0 12px 32px rgba(0,0,0,.3)}.modal-title{margin:0 0 8px;font-size:16px;font-weight:700;color:#7b1113}.modal-body{margin:0 0 16px;font-size:13px;line-height:1.5;color:#44403c}.modal-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}.modal-btn{font:inherit;font-weight:600;border-radius:6px;padding:7px 14px;cursor:pointer}.modal-btn--cancel{background:#fff;color:#292524;border:1px solid #d6d3d1}.modal-btn--confirm{background:#7b1113;color:#fff;border:1px solid #5c0c0e}.modal-btn--danger{background:#fff;color:#991b1b;border:1px solid #dc2626}.lock-overlay{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:24px;background-color:rgba(123,17,19,.28);background-image:linear-gradient(to right,rgba(220,38,38,.5) 1px,transparent 1px),linear-gradient(to bottom,rgba(220,38,38,.5) 1px,transparent 1px);background-size:24px 24px;cursor:wait;user-select:none;pointer-events:all}.lock-message{max-width:520px;padding:20px 28px;border:2px solid #dc2626;border-radius:10px;background:#7b1113;color:#fff;font-size:16px;font-weight:700;line-height:1.5;text-align:center;box-shadow:0 10px 30px rgba(0,0,0,.45)}.lock-card{display:flex;flex-direction:column;align-items:center;gap:12px;max-width:560px}.lock-unlock{font:inherit;font-size:13px;font-weight:650;color:#7b1113;background:#fff;border:1px solid #fff;border-radius:8px;padding:8px 16px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.25)}.lock-unlock:hover{background:#fdf2f2}[hidden]{display:none!important}`;
+      style.textContent = `:host{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;width:100%;box-sizing:border-box}.bar-left,.bar-right{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px}.bar-right{margin-left:auto}.refresh-btn{font:inherit;color:inherit;background:transparent;border:1px solid currentColor;border-radius:6px;padding:6px 10px;cursor:pointer}.refresh-btn:disabled{opacity:.55;cursor:not-allowed}.apply-btn{font:inherit;font-size:15px;font-weight:750;color:#fff;background:linear-gradient(135deg,#991b1b,#7b1113);border:1px solid #5c0c0e;border-radius:8px;padding:10px 20px;min-height:42px;cursor:pointer;box-shadow:0 3px 8px rgba(92,12,14,.32)}.apply-btn:hover:not(:disabled){background:#991b1b;box-shadow:0 4px 10px rgba(92,12,14,.38)}.apply-btn:active:not(:disabled){background:#5c0c0e}.apply-btn:disabled{opacity:.55;cursor:not-allowed;box-shadow:none}.refresh-btn:focus-visible,.apply-btn:focus-visible,.modal-btn:focus-visible{outline:3px solid #bd8618;outline-offset:2px}.reveal-top-btn{font:800 11px/1.15 system-ui,sans-serif;letter-spacing:.05em;color:#fff;background:linear-gradient(135deg,#b45309,#7b1113);border:1px solid #7b1113;border-radius:7px;padding:7px 12px;cursor:pointer;box-shadow:0 2px 8px #7b111340;white-space:nowrap}.reveal-top-btn:hover:not(:disabled){background:linear-gradient(135deg,#d97706,#991b1b);box-shadow:0 4px 12px #7b111355}.reveal-top-btn:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}.reveal-top-btn:focus-visible{outline:3px solid #bd8618;outline-offset:2px}.history-btn{font:inherit;font-size:12px;font-weight:650;color:#44403c;background:#fff;border:1px solid #d6d3d1;border-radius:6px;padding:6px 10px;cursor:pointer;white-space:nowrap}.history-btn:hover:not(:disabled){background:#f5f5f4;border-color:#a8a29e}.history-btn:disabled{opacity:.45;cursor:not-allowed}.history-btn:focus-visible{outline:3px solid #bd8618;outline-offset:2px}.curriculum-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;width:100%;margin-top:6px;padding:8px 10px;border:1px solid #e7e5e4;border-radius:8px;background:#fafaf9}.curriculum-label{font-size:12px;font-weight:700;color:#57534e;text-transform:uppercase;letter-spacing:.04em}.curriculum-select{font:inherit;font-size:12px;padding:5px 8px;border:1px solid #d6d3d1;border-radius:6px;background:#fff;color:#292524}.curriculum-btn{font:inherit;font-size:12px;font-weight:650;color:#7b1113;background:#fff;border:1px solid #c9a9a9;border-radius:6px;padding:5px 10px;cursor:pointer;white-space:nowrap}.curriculum-btn:hover:not(:disabled){background:#fdf2f2}.curriculum-btn:disabled{opacity:.5;cursor:not-allowed}.curriculum-codes{display:flex;flex-wrap:wrap;gap:4px;width:100%}.curriculum-chip{font-size:11px;font-weight:650;color:#44403c;background:#fff;border:1px solid #d6d3d1;border-radius:999px;padding:2px 8px;white-space:nowrap}.curriculum-status{font-size:11px;font-weight:600;color:#166534;margin-left:auto}.apply-notice{font-size:12px;font-weight:600;color:#166534;background:#dcfce7;border:1px solid #86efac;border-radius:6px;padding:4px 10px}.apply-notice--error{color:#991b1b;background:#fef2f2;border-color:#dc2626}.modal-backdrop{position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px}.modal-card{max-width:440px;width:100%;background:#fff;color:#292524;border:1px solid #d6d3d1;border-radius:10px;padding:20px;box-shadow:0 12px 32px rgba(0,0,0,.3)}.modal-title{margin:0 0 8px;font-size:16px;font-weight:700;color:#7b1113}.modal-body{margin:0 0 16px;font-size:13px;line-height:1.5;color:#44403c}.modal-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}.modal-btn{font:inherit;font-weight:600;border-radius:6px;padding:7px 14px;cursor:pointer}.modal-btn--cancel{background:#fff;color:#292524;border:1px solid #d6d3d1}.modal-btn--confirm{background:#7b1113;color:#fff;border:1px solid #5c0c0e}.modal-btn--danger{background:#fff;color:#991b1b;border:1px solid #dc2626}.lock-overlay{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:24px;background-color:rgba(123,17,19,.28);background-image:linear-gradient(to right,rgba(220,38,38,.5) 1px,transparent 1px),linear-gradient(to bottom,rgba(220,38,38,.5) 1px,transparent 1px);background-size:24px 24px;cursor:wait;user-select:none;pointer-events:all}.lock-message{max-width:520px;padding:20px 28px;border:2px solid #dc2626;border-radius:10px;background:#7b1113;color:#fff;font-size:16px;font-weight:700;line-height:1.5;text-align:center;box-shadow:0 10px 30px rgba(0,0,0,.45)}.lock-card{display:flex;flex-direction:column;align-items:center;gap:12px;max-width:560px}.lock-unlock{font:inherit;font-size:13px;font-weight:650;color:#7b1113;background:#fff;border:1px solid #fff;border-radius:8px;padding:8px 16px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.25)}.lock-unlock:hover{background:#fdf2f2}.curriculum-btn--create{color:#fff;background:linear-gradient(135deg,#b45309,#7b1113);border-color:#7b1113;font-weight:800;letter-spacing:.03em;box-shadow:0 2px 8px #7b111340}.curriculum-btn--create:hover:not(:disabled){background:linear-gradient(135deg,#d97706,#991b1b);box-shadow:0 4px 12px #7b111355}.curriculum-btn--create:disabled{background:#a8a29e;border-color:#a8a29e;color:#fff}.curriculum-btn--mini{padding:3px 8px;font-size:11px}.curriculum-custom{display:flex;flex-direction:column;gap:6px;width:100%;padding:8px;border:1px dashed #c9a9a9;border-radius:7px;background:#fff7ed}.curriculum-custom__head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:800;color:#7b1113}.curriculum-custom__rows{display:flex;flex-direction:column;gap:5px}.curriculum-custom__row{display:flex;align-items:center;gap:6px}.curriculum-custom__row label{min-width:54px;font-size:11px;font-weight:700;color:#57534e}.curriculum-custom__row input{flex:1;min-width:0;font:inherit;font-size:12px;padding:4px 7px;border:1px solid #d6d3d1;border-radius:5px;background:#fff;color:#292524}.curriculum-custom__row input:disabled{background:#f5f5f4;color:#7b1113;font-weight:700}.curriculum-custom__row button{font:inherit;font-size:11px;font-weight:700;color:#7b1113;background:#fff;border:1px solid #c9a9a9;border-radius:5px;padding:4px 7px;cursor:pointer}.curriculum-custom__status{font-size:11px;font-weight:600;color:#57534e;min-height:14px}.create-warning{font:600 13px/1.55 system-ui,sans-serif;color:#7b1113}.create-warning strong{display:block;margin-bottom:4px;font:900 16px/1.2 system-ui,sans-serif;letter-spacing:.04em;color:#991b1b}.create-warning em{font-style:italic;font-weight:900;color:#b45309}.reveal-backdrop{position:fixed;inset:0;z-index:2147483644;background:radial-gradient(circle at 50% 30%,#3b0a0c 0,#09090b 58%,#000 100%);display:flex;align-items:center;justify-content:center;padding:18px;pointer-events:all;overflow:auto}.reveal-card{width:min(940px,96vw);max-height:92vh;overflow:auto;border:2px solid #d97706;border-radius:16px;background:linear-gradient(160deg,#1c1917,#292524);color:#fff;box-shadow:0 24px 80px #000,0 0 0 1px #f59e0b55,0 0 40px #b4530955;padding:22px}.reveal-kicker{font:800 12px/1.2 system-ui,sans-serif;letter-spacing:.18em;color:#fbbf24;text-transform:uppercase;text-align:center}.reveal-headline{margin:8px 0 10px;font:900 26px/1.15 system-ui,sans-serif;text-align:center;color:#fff;text-transform:uppercase;text-shadow:0 2px 18px #f59e0b55}.reveal-sub{text-align:center;color:#fde68a;font:600 13px/1.45 system-ui,sans-serif}.reveal-warning{margin:10px auto 4px;max-width:820px;text-align:center;color:#fde68a;font:600 13px/1.5 system-ui,sans-serif}.reveal-warning strong{display:block;color:#fbbf24;font:900 16px/1.2 system-ui,sans-serif;letter-spacing:.08em;margin-bottom:3px}.reveal-warning em{font-style:italic;font-weight:900;color:#fff}.reveal-schedule-image{display:block;width:100%;max-height:44vh;object-fit:contain;margin:10px auto 4px;border:1px solid #f59e0b66;border-radius:10px;background:#fff;box-shadow:0 12px 32px #0008}.reveal-meta{margin:4px 0 8px;text-align:center;color:#a8a29e;font:600 11px/1.35 system-ui,sans-serif}.reveal-verdict{margin:14px auto;max-width:760px;padding:10px 14px;border-radius:10px;text-align:center;font:800 14px/1.4 system-ui,sans-serif}.reveal-verdict--clean{background:#052e16;border:1px solid #10b981;color:#bbf7d0;box-shadow:0 0 22px #10b98133}.reveal-verdict--chaos{background:#4c0519;border:1px solid #f43f5e;color:#ffe4e6;box-shadow:0 0 22px #f43f5e33}.reveal-grid-preview{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:7px;margin:14px 0;max-height:34vh;overflow:auto;padding:2px}.reveal-course{padding:7px 9px;border-radius:7px;background:#0c0a09;border:1px solid #44403c;font:600 12px/1.35 system-ui,sans-serif}.reveal-course strong{color:#fbbf24}.reveal-course span{display:block;color:#d6d3d1;font-size:11px}.reveal-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:16px}.reveal-btn{font:800 13px/1.2 system-ui,sans-serif;border-radius:8px;padding:10px 16px;cursor:pointer;border:1px solid #57534e;background:#fff;color:#292524}.reveal-btn--download{background:linear-gradient(135deg,#f59e0b,#b45309);border-color:#b45309;color:#fff;text-decoration:none;display:inline-flex;align-items:center}.reveal-btn--apply{background:#fff;color:#7b1113;border-color:#fca5a5}.reveal-btn--ghost{background:transparent;color:#fde68a;border-color:#a16207}.reveal-btn:hover{filter:brightness(1.08)}.reveal-btn:disabled{opacity:.5;cursor:not-allowed}.reveal-stage{position:fixed;inset:0;z-index:2147483644;display:flex;align-items:center;justify-content:center;padding:20px;background:radial-gradient(circle at 50% 25%,#4c0519 0,#18181b 55%,#000 100%);color:#fff;overflow:hidden}.reveal-stage:before{content:"";position:absolute;inset:-30%;background:conic-gradient(from 0deg,transparent 0deg,#f59e0b22 40deg,transparent 80deg,#dc262622 150deg,transparent 200deg);animation:gradesim-reveal-spin 8s linear infinite}.reveal-stage:after{content:"";position:absolute;inset:0;pointer-events:none;background-image:repeating-linear-gradient(0deg,#ffffff06 0 1px,transparent 1px 4px),linear-gradient(#f59e0b0b 1px,transparent 1px),linear-gradient(90deg,#f59e0b0b 1px,transparent 1px);background-size:auto,52px 52px,52px 52px;animation:gradesim-reveal-scan 2.6s linear infinite;mix-blend-mode:screen}.reveal-stage--climax{animation:gradesim-reveal-flash .45s ease-out}.reveal-countdown{height:64px;margin:6px 0 0;font:900 64px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:#fbbf24;text-shadow:0 0 30px #f59e0b,0 0 70px #ef4444;letter-spacing:.08em}.reveal-stage__card{position:relative;z-index:1;width:min(720px,94vw);text-align:center;border:1px solid #f59e0b66;border-radius:18px;background:#0c0a09dd;padding:26px;box-shadow:0 22px 90px #000,inset 0 0 50px #f59e0b12;animation:gradesim-reveal-pulse 1.5s ease-in-out infinite}.reveal-stage__kicker{font:900 12px/1.2 system-ui,sans-serif;letter-spacing:.2em;color:#fbbf24}.reveal-stage__title{margin:10px 0 4px;font:900 28px/1.15 system-ui,sans-serif;text-transform:uppercase;color:#fff;text-shadow:0 0 24px #f59e0b88}.reveal-stage__status{min-height:22px;margin:12px 0;font:700 14px/1.4 system-ui,sans-serif;color:#fde68a}.reveal-reel{display:flex;flex-direction:column;gap:6px;margin:16px auto;width:min(430px,88vw);padding:12px;border-radius:10px;background:#000;border:1px solid #f59e0b55;box-shadow:inset 0 0 30px #f59e0b18}.reveal-reel__line{font:800 18px/1.25 ui-monospace,SFMono-Regular,Menlo,monospace;color:#fbbf24;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;letter-spacing:.04em}.reveal-reel__line:nth-child(2){color:#f97316;opacity:.85}.reveal-reel__line:nth-child(3){color:#fb923c;opacity:.55}.reveal-progress{height:10px;border-radius:999px;background:#292524;border:1px solid #57534e;overflow:hidden;margin:16px 0}.reveal-progress span{display:block;height:100%;width:0;background:linear-gradient(90deg,#dc2626,#f59e0b,#fde68a);box-shadow:0 0 18px #f59e0b;transition:width .25s ease}.reveal-stage__skip{margin-top:6px;font:700 12px/1.2 system-ui,sans-serif;background:transparent;color:#e7e5e4;border:1px solid #57534e;border-radius:7px;padding:7px 12px;cursor:pointer}.reveal-stage__skip:hover{background:#292524}@keyframes gradesim-reveal-spin{to{transform:rotate(360deg)}}@keyframes gradesim-reveal-pulse{0%,100%{box-shadow:0 22px 90px #000,inset 0 0 50px #f59e0b12,0 0 0 1px #f59e0b22}50%{box-shadow:0 22px 110px #000,inset 0 0 70px #f59e0b22,0 0 28px #f59e0b33}}@keyframes gradesim-reveal-scan{to{background-position:0 4px,0 52px,52px 0}}@keyframes gradesim-reveal-flash{0%{filter:brightness(1)}18%{filter:brightness(2.6);background:#fff}38%{filter:brightness(1.4);background:#fef3c7}100%{filter:brightness(1)}}@media(max-width:640px){.reveal-headline{font-size:20px}.reveal-stage__title{font-size:22px}.reveal-card{padding:16px}}[hidden]{display:none!important}`;
 
       const leftGroup = document.createElement('div');
       leftGroup.className = 'bar-left';
@@ -3002,7 +3911,13 @@
       const status = document.createElement('span');
       status.setAttribute('role', 'status');
       if (status.style) status.style.marginLeft = '8px';
-      leftGroup.append(button, status);
+      const topRevealButton = document.createElement('button');
+      topRevealButton.type = 'button';
+      topRevealButton.className = 'reveal-top-btn';
+      topRevealButton.setAttribute('data-gradesim-reveal-top', 'true');
+      topRevealButton.textContent = 'PREDICT MY NEXT SEMESTER SCHEDULE';
+      topRevealButton.disabled = true;
+      leftGroup.append(button, status, topRevealButton);
 
       const rightGroup = document.createElement('div');
       rightGroup.className = 'bar-right';
@@ -3160,7 +4075,7 @@
 
       const createScheduleButton = document.createElement('button');
       createScheduleButton.type = 'button';
-      createScheduleButton.className = 'curriculum-btn';
+      createScheduleButton.className = 'curriculum-btn curriculum-btn--create';
       createScheduleButton.textContent = 'Create a Schedule';
       const curriculumAllButton = document.createElement('button');
       curriculumAllButton.type = 'button';
@@ -3172,6 +4087,29 @@
       browseAllButton.className = 'curriculum-btn curriculum-btn--browse';
       browseAllButton.setAttribute('data-gradesim-browse', 'true');
       browseAllButton.textContent = 'Browse all courses';
+
+      const customSchedule = document.createElement('div');
+      customSchedule.className = 'curriculum-custom';
+      customSchedule.hidden = true;
+      customSchedule.setAttribute('data-gradesim-custom', 'true');
+      const customHead = document.createElement('div');
+      customHead.className = 'curriculum-custom__head';
+      const customTitle = document.createElement('span');
+      customTitle.textContent = 'Add your own schedule';
+      const customClear = document.createElement('button');
+      customClear.type = 'button';
+      customClear.className = 'curriculum-btn curriculum-btn--mini';
+      customClear.textContent = 'Clear';
+      customHead.append(customTitle, customClear);
+      const customRows = document.createElement('div');
+      customRows.className = 'curriculum-custom__rows';
+      const customStatus = document.createElement('div');
+      customStatus.className = 'curriculum-custom__status';
+      customStatus.setAttribute('role', 'status');
+      const customDatalist = document.createElement('datalist');
+      customDatalist.id = `gradesim-custom-subjects-${Date.now()}`;
+      customSchedule.append(customHead, customRows, customStatus, customDatalist);
+
       const curriculumStatus = document.createElement('span');
       curriculumStatus.className = 'curriculum-status';
       curriculumStatus.setAttribute('role', 'status');
@@ -3179,8 +4117,9 @@
       curriculumCodes.className = 'curriculum-codes';
       const generatedList = document.createElement('div');
       generatedList.className = 'curriculum-generated';
-      curriculumBar.append(programWrap, curriculumWrap, createScheduleButton, curriculumAllButton,
-        browseAllButton, curriculumStatus, curriculumCodes, generatedList);
+      curriculumBar.append(programWrap, curriculumWrap, createScheduleButton,
+        curriculumAllButton, browseAllButton, customSchedule, curriculumStatus, curriculumCodes,
+        generatedList);
 
       root.append(style, leftGroup, rightGroup, confirmModal, warningModal, lockOverlay);
 
@@ -3201,6 +4140,12 @@
         curriculumStatus,
         curriculumAllButton,
         createScheduleButton,
+        topRevealButton,
+        customSchedule,
+        customRows,
+        customStatus,
+        customDatalist,
+        customSubjects: readCustomSubjects(),
         curriculumYear: '',
         curriculumGroups: [],
         programCode: '',
@@ -3241,11 +4186,13 @@
       if (scheduleData) {
         curriculumSelect.disabled = true;
         createScheduleButton.disabled = true;
+        topRevealButton.disabled = true;
         curriculumAllButton.disabled = true;
         bindProgramSelect(view);
       } else {
         curriculumSelect.disabled = true;
         createScheduleButton.disabled = true;
+        topRevealButton.disabled = true;
         curriculumAllButton.disabled = true;
       }
       curriculumSelect.addEventListener('change', () => {
@@ -3253,17 +4200,33 @@
         view.showAllSubjects = false;
         writeSession(YEAR_SESSION_KEY, view.curriculumYear);
         clearGeneratedSchedule(view);
-        view.curriculumStatus.textContent = 'Curriculum changed. Press Create a Schedule.';
         renderCurriculumCodes(view);
+        renderCustomSchedule(view);
+        view.curriculumStatus.textContent = view.curriculumYear === CUSTOM_KEY
+          ? 'Add your subjects below, then press Create or Predict.'
+          : 'Curriculum changed. Press Create a Schedule.';
+        syncLockState();
       });
       curriculumAllButton.addEventListener('click', () => {
         view.showAllSubjects = !view.showAllSubjects;
         renderCurriculumCodes(view);
       });
+      customClear.addEventListener('click', () => {
+        view.customSubjects = [];
+        writeCustomSubjects(view);
+        resetCustomRows(view);
+        renderCurriculumCodes(view);
+        view.customStatus.textContent = 'Custom schedule cleared.';
+        syncLockState();
+      });
       createScheduleButton.addEventListener('click', () => { requestCreateSchedule(view, curriculumSelect.value); });
+      topRevealButton.addEventListener('click', () => {
+        requestCreateSchedule(view, view.curriculumSelect.value, { reveal: true });
+      });
       if (scheduleData) renderCurriculumCodes(view);
       mountCurriculum(view);
       syncHistoryButtons();
+      setTimeout(() => showPendingReveal(view), 900);
 
       button.addEventListener('click', async () => {
         if (applyLocked()) return;
@@ -3289,7 +4252,8 @@
             refreshStatuses.set(status, requestedAt);
             if (!showRefreshState(status, requestedAt)) status.textContent = 'Refreshing in the background…';
           } else {
-            status.textContent = `Updated on this device${result.count ? ` (${result.count} classes)` : ''}.`;
+            const took = Number(result.ms);
+            status.textContent = `Updated on this device${result.count ? ` (${result.count} classes)` : ''}${took > 0 ? ` in ${(took / 1000).toFixed(1)}s` : ''}.`;
           }
         } catch { status.textContent = 'Reload this page after updating GradeSim.'; }
         finally {
@@ -3448,8 +4412,17 @@
   chrome.storage.onChanged.addListener(changes => {
     if (changes.amisInstructors) {
       cache = changes.amisInstructors.newValue;
-      // The class list itself is the strongest completion signal; update a
-      // waiting refresh button even if the small status record was missed.
+      for (const view of connectViews) {
+        if (view.curriculumYear === CUSTOM_KEY) renderCustomSchedule(view);
+      }
+      // The class list itself is the strongest completion signal; stop the
+      // overlay as soon as this term's new rows arrive.
+      if (classRefreshOverlay && cache?.fetchedAt
+        && (!classRefreshOverlayTerm || String(cache.term).trim() === classRefreshOverlayTerm)
+        && Number(cache.fetchedAt) >= classRefreshStarted) {
+        stopClassRefreshOverlay();
+      }
+      // Update a waiting refresh button even if the small status record was missed.
       if (refreshStatuses.size && cache?.fetchedAt) {
         for (const [statusEl, requestedAt] of [...refreshStatuses]) {
           if (Number(cache.fetchedAt) >= requestedAt) {
@@ -3461,6 +4434,9 @@
     }
     if (changes.amisClassRefresh) {
       classRefreshState = changes.amisClassRefresh.newValue || null;
+      if (classRefreshOverlay && classRefreshState?.estimateMs) {
+        classRefreshEstimateMs = Number(classRefreshState.estimateMs) || classRefreshEstimateMs;
+      }
       if ((classRefreshState?.state === 'done' || classRefreshState?.state === 'error')
         && (!classRefreshOverlayTerm || classRefreshState.term == null
           || String(classRefreshState.term).trim() === classRefreshOverlayTerm)) {

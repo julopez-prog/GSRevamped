@@ -252,6 +252,52 @@ async function page(pages, tokenChange = false) {
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.strictEqual(reloads, 2, 'undo and redo reload the planner frame to hydrate the restored plan');
 
+  // A reload must keep the whole redo chain, not just one step.
+  const planC = planJson([
+    { courseCode: 'CMSC 12', section: 'A', type: 'LEC' },
+    { courseCode: 'MATH 27', section: 'B', type: 'LEC' },
+    { courseCode: 'STS 1', section: 'C', type: 'LEC' },
+  ]);
+  const reloadStore = new Map([
+    ['room-tba-planner', planA],
+    ['active-term-id', '1262'],
+    ['amisPlannerHistory', JSON.stringify({ undo: [], redo: [planC, planB], last: planA })],
+  ]);
+  let reloadAnimation, reloadKeydown;
+  const reloadContext = vm.createContext({
+    document: {
+      createElement: element,
+      documentElement: { dataset: {} },
+      querySelector: selector => (selector === '[data-amis-connect]' ? { dataset: { term: '1262' } } : null),
+      querySelectorAll: selector => (selector === '.planner-offering' ? cardsFor(reloadStore.get('room-tba-planner')) : []),
+      addEventListener: (type, callback) => { if (type === 'keydown') reloadKeydown = callback; },
+    },
+    localStorage: { getItem: key => reloadStore.get(key) ?? null, setItem: (key, value) => reloadStore.set(key, value) },
+    dispatchEvent: () => true,
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    StorageEvent: class { constructor(type, init) { this.type = type; this.key = init?.key; } },
+    location: { origin: 'https://room-tba.uplb.tools', reload: () => {} },
+    requestAnimationFrame: callback => { reloadAnimation = callback; },
+    setTimeout: callback => { callback(); return 0; },
+    setInterval() {},
+    MutationObserver: class { observe() {} },
+    chrome: { storage: { local: { get: async () => ({}), set: async () => {} }, onChanged: { addListener() {} } } },
+  });
+  vm.runInContext(source('amis-data'), reloadContext);
+  vm.runInContext(source('room-tba'), reloadContext);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.strictEqual(reloadContext.gradeSimHistoryInfo().redo.length, 2,
+    'the reloaded history keeps both redo steps');
+  const reloadPress = key => reloadKeydown({
+    key, ctrlKey: true, preventDefault() {}, stopPropagation() {}, target: { tagName: 'DIV' },
+  });
+  reloadPress('y');
+  assert.strictEqual(reloadStore.get('room-tba-planner'), planB,
+    'the first redo after a reload applies the next snapshot');
+  reloadPress('y');
+  assert.strictEqual(reloadStore.get('room-tba-planner'), planC,
+    'the second redo after a reload reaches the end of the redo chain');
+
   // A dropped block can lose either half of a CPT offering. The reconcile
   // compares the plan with the AMIS cache and repairs only that unit.
   async function planUnitsContext(sections) {
@@ -265,11 +311,13 @@ async function page(pages, tokenChange = false) {
     const cache = {
       term: '1262', fetchedAt: Date.now(), names: {},
       classes: [
-        { term_id: 1262, course: abe, section: 'B', type: 'LEC', facility_id: 'WPD Hall LR108',
-          class_dates: [{ date: 'WF', start_time: '9:00 AM', end_time: '10:00 AM' }] },
-        { term_id: 1262, course: abe, section: 'B1C', type: 'CPT', parent: { section: 'B', type: 'LEC', term_id: 1262 },
+        { term_id: 1262, course: abe, section: 'B1C', type: 'CPT',
+          parent: { section: 'B', type: 'LEC', term_id: 1262, facility_id: 'WPD Hall LR108',
+            class_dates: [{ date: 'WF', start_time: '9:00 AM', end_time: '10:00 AM' }] },
           class_dates: [{ date: 'T', start_time: '1:00 PM', end_time: '4:00 PM' }] },
-        { term_id: 1262, course: abe, section: 'B2C', type: 'CPT', parent: { section: 'B', type: 'LEC', term_id: 1262 },
+        { term_id: 1262, course: abe, section: 'B2C', type: 'CPT',
+          parent: { section: 'B', type: 'LEC', term_id: 1262, facility_id: 'WPD Hall LR108',
+            class_dates: [{ date: 'WF', start_time: '9:00 AM', end_time: '10:00 AM' }] },
           class_dates: [{ date: 'TH', start_time: '1:00 PM', end_time: '4:00 PM' }] },
       ],
     };
@@ -460,9 +508,39 @@ async function page(pages, tokenChange = false) {
   assert(/CLASS_REFRESH_AFTER_CREATE_MS/.test(roomSource) && /silentRefreshClasses/.test(roomSource)
     && /silent class refresh scheduled/.test(roomSource),
     'a stale cache refreshes silently after Create a Schedule');
-  assert(/PLEASE WAIT FOR THE CLASSES TO REFRESH/.test(roomSource)
+  assert(/Please wait, refreshing classes from AMIS/.test(roomSource)
     && /data-gradesim-class-refresh/.test(roomSource) && /classRefreshStarted/.test(roomSource),
     'class refresh shows the red grid and a stopwatch over the timetable');
+  assert(/data-gradesim-class-refresh-eta/.test(roomSource) && /Estimated finish/.test(roomSource)
+    && /estimateClassRefreshMs/.test(roomSource),
+    'class refresh shows an estimated finish below the stopwatch');
+  assert(/data-gradesim-class-refresh-tip/.test(roomSource) && /AMIS tip:/.test(roomSource)
+    && /504 Bad Gateway/.test(roomSource) && /COIs and department consents/.test(roomSource),
+    'the red block carries a concise AMIS 101 tip');
+  assert(/classRefreshTipTimer/.test(roomSource) && /startAmisTipRotation/.test(roomSource)
+    && /}, 3000\)/.test(roomSource),
+    'AMIS tips rotate to the next phrase every three seconds');
+  assert(/CLASS_REFRESH_MIN_MS = 5000/.test(roomSource) && /classRefreshFinishTimer/.test(roomSource),
+    'the refresh overlay is held for at least five seconds');
+  assert(/PREDICT MY NEXT SEMESTER SCHEDULE/.test(roomSource)
+    && /data-gradesim-reveal/.test(roomSource) && /reveal-stage/.test(roomSource)
+    && /CONGRATULATIONS \(or not\) THIS WILL BE YOUR SCHEDULE FOR AMIS/.test(roomSource),
+    'the reveal button launches the suspense stage and exact headline');
+  assert(/WARNING !/.test(roomSource) && /fate and destiny/.test(roomSource)
+    && /data-gradesim-reveal-countdown/.test(roomSource),
+    'the reveal warning and lock-in countdown are present');
+  assert(/Download Schedule Image/.test(roomSource) && /gradesim-schedule\.png/.test(roomSource)
+    && /scheduleImageDataUrl/.test(roomSource) && /data-gradesim-reveal-modal/.test(roomSource),
+    'the reveal card offers an explicit PNG download');
+  assert(/media\/drumroll\.mp3/.test(roomSource) && /media\/heartbeat\.mp3/.test(roomSource)
+    && /media\/clap\.mp3/.test(roomSource) && /playRevealSound/.test(roomSource),
+    'the reveal stage uses the bundled drumroll, heartbeat and clap sounds');
+  assert(/curriculum-btn--create/.test(roomSource) && /linear-gradient\(135deg,#b45309,#7b1113\)/.test(roomSource),
+    'Create a Schedule uses the gradient call to action');
+  assert(/Add your own schedule/.test(roomSource) && /CUSTOM_SESSION_KEY/.test(roomSource)
+    && /curriculum-custom__row/.test(roomSource) && /resetCustomRows/.test(roomSource)
+    && /Input \$\{/.test(roomSource),
+    'the curriculum dropdown accepts a custom subject-by-subject schedule');
   assert(/async function ensureActivePlanUnits\(/.test(roomSource) && /plan unit reconcile/.test(roomSource)
     && /planner-block__label/.test(roomSource),
     'a dropped planner block reconciles the lecture/CPT unit against AMIS');
@@ -519,6 +597,8 @@ async function page(pages, tokenChange = false) {
   assert(/function addSubjectToPlan\(/.test(roomSource), 'clicking a subject places a fitting section');
   assert(/pickFittingSection/.test(roomSource), 'subject clicks use the fitting-section picker');
   assert(/chip\.tagName === 'BUTTON'/.test(roomSource), 'curriculum pills are clickable buttons');
+  assert(/Filled by Create a Schedule/.test(roomSource) && /pick GE, FE and MAJ electives/.test(roomSource),
+    'FE and MAJ chips are roles, not literal Add buttons');
   assert(!/writePlannerSections\(picked, \{ merge: true \}\)/.test(roomSource), 'a clicked subject is not written to storage the planner never reads');
 
   const scheduleSource = source('planner-schedule');
@@ -771,6 +851,7 @@ async function page(pages, tokenChange = false) {
   let bgFetchPages = [];
   let bgFetchStatus = 200;
   let bgFetchToken = 'Bearer synthetic-token';
+  let bgRejectLargePage = false;
   let bgTabs = [];
   let bgTabMessages = {};
   let bgTabRemoved = null;
@@ -781,6 +862,9 @@ async function page(pages, tokenChange = false) {
       return { ok: true, status: 200, json: async () => ({}) };
     }
     assert.strictEqual(options.headers.Authorization, bgFetchToken);
+    if (bgRejectLargePage && Number(parsed.searchParams.get('items')) > 10000) {
+      return { ok: false, status: 422 };
+    }
     await new Promise((resolve, reject) => {
       const timer = setTimeout(resolve, 5);
       options.signal?.addEventListener('abort', () => {
@@ -915,6 +999,11 @@ async function page(pages, tokenChange = false) {
   assert.strictEqual(bgRefresh.count, 2);
   assert.strictEqual(bgRefresh.pages, 2);
   assert.strictEqual(bgFetchCalls, 2, 'both AMIS pages are fetched');
+  assert(Number.isFinite(bgRefresh.timings?.firstPageMs) && Number.isFinite(bgRefresh.timings?.mapMs)
+    && Number.isFinite(bgRefresh.timings?.saveMs) && Number.isFinite(bgRefresh.timings?.totalMs)
+    && bgRefresh.timings?.pageSize === 20000,
+    'the background reports the page size, page, mapping and save timings used by the ETA');
+  assert(bgStore.amisClassRefresh.estimateMs >= 1500, 'the refresh status carries an ETA estimate');
   assert.strictEqual(bgStore.amisInstructors.classes.length, 2);
   assert.strictEqual(bgStore.amisInstructors.classes[0].active_class_size, undefined,
     'unused class sizes are not stored');
@@ -927,6 +1016,20 @@ async function page(pages, tokenChange = false) {
   assert.strictEqual(bgStore.amisClassMeta.term, '1262');
   assert.strictEqual(bgStore.amisClassMeta.count, 2);
 
+  // A larger first page is a speed optimisation only: if AMIS rejects it, the
+  // background retries at the old 10,000-row size.
+  bgFetchPages = [[bgRow]];
+  bgRejectLargePage = true;
+  bgFetchCalls = 0;
+  const fallback = await sendBackground({
+    type: 'AMIS_INSTRUCTORS_REFRESH', term: 1256, wait: true,
+    token: 'Bearer synthetic-token', sessionId: 'session-1',
+  }, { url: 'https://amis.uplb.edu.ph/student/enrollment' });
+  assert.strictEqual(fallback.ok, true, fallback.error);
+  assert.strictEqual(fallback.count, 1);
+  assert(bgFetchCalls >= 3, 'a rejected large page is retried at 10,000 rows');
+  bgRejectLargePage = false;
+
   // Two tabs asking for the same term share one background fetch.
   bgFetchPages = [[bgRow]];
   bgFetchCalls = 0;
@@ -936,7 +1039,8 @@ async function page(pages, tokenChange = false) {
   ]);
   assert.strictEqual(refreshA.ok, true);
   assert.strictEqual(refreshB.ok, true);
-  assert.strictEqual(bgFetchCalls, 1, 'a simultaneous refresh reuses the in-flight fetch');
+  assert.strictEqual(bgFetchCalls, 2,
+    'a simultaneous refresh reuses the in-flight page 1 + speculative page 2 fetch');
 
   // A newer term aborts the older fetch instead of letting it overwrite the cache.
   bgFetchPages = [[bgRow]];
@@ -962,7 +1066,10 @@ async function page(pages, tokenChange = false) {
     { url: 'https://room-tba.uplb.tools/planner' });
   assert.strictEqual(early.ok, true);
   assert.strictEqual(early.pending, true);
-  for (let i = 0; i < 200 && bgStore.amisClassRefresh?.state !== 'done'; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  for (let i = 0; i < 200
+    && (String(bgStore.amisInstructors?.term) !== '1260' || bgStore.amisClassRefresh?.state !== 'done'); i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
   assert.strictEqual(bgStore.amisClassRefresh.state, 'done');
   assert.strictEqual(String(bgStore.amisInstructors.term), '1260');
   const fetchCountBeforeReuse = bgFetchCalls;
