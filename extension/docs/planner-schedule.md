@@ -214,11 +214,19 @@ the planner-reload path stores a short-lived session payload and reopens after
 the reload. `Create a Schedule` uses the same amber-to-crimson gradient as the
 predict button.
 
-The curriculum dropdown also has **Add your own schedule**. It shows `Input 1`,
-then `Input 2`, and so on; each input is an actual subject code searched through
-the live AMIS subject datalist and validated before it is added. Only the
-subject is needed — GradeSim chooses a fitting section and still places subjects
-even if an overlap remains.
+The curriculum dropdown places **Add your own schedule** directly below
+`Choose year and semester` and styles the option bold blue; selecting it does
+not recolor the rest of the control. The editor uses the site’s light
+bordered-card language: the subject search field sits in its own compact box
+with a separate bold-green `Add` box to its right. Each added course is an
+encompassing card with an italic `Input N` label, bold subject code, subject
+name directly underneath, and a red `Remove` rectangle. The header carries a
+subject-count pill and a Clear action that disables when empty; an empty-state
+card explains the next step. Each input is an actual subject code searched
+through the live AMIS subject datalist and validated before it is added. If the
+live AMIS class list is missing, pressing Add automatically runs the class
+refresh first and retries the subject. Only the subject is needed — GradeSim
+chooses a fitting section and still places subjects even if an overlap remains.
 
 ## Apply validation
 

@@ -541,6 +541,23 @@ async function page(pages, tokenChange = false) {
     && /curriculum-custom__row/.test(roomSource) && /resetCustomRows/.test(roomSource)
     && /Input \$\{/.test(roomSource),
     'the curriculum dropdown accepts a custom subject-by-subject schedule');
+  assert(/customOption\.style\.color = '#1d4ed8'/.test(roomSource)
+    && /curriculum-custom__course-body/.test(roomSource) && /curriculum-custom__addbox/.test(roomSource)
+    && /curriculum-custom__course-remove/.test(roomSource) && /curriculum-custom__empty/.test(roomSource),
+    'the custom editor uses boxed add controls and structured course cards');
+  assert(/async function addCustomSubject/.test(roomSource) && /await refreshClasses\(view\)/.test(roomSource),
+    'Add automatically refreshes AMIS when the live subject list is missing');
+  assert(/function ensureCustomScheduleStyle\(/.test(roomSource)
+    && /gradesim-custom-schedule-style/.test(roomSource)
+    && /\[data-gradesim-curriculum="true"\] \.curriculum-custom__course/.test(roomSource),
+    'custom editor CSS is installed in the light DOM and scoped to the GradeSim host');
+  assert(/curriculum-custom__addbox/.test(roomSource)
+    && /color:#15803d/.test(roomSource)
+    && /curriculum-custom__course-index/.test(roomSource)
+    && /font:italic 600/.test(roomSource)
+    && /curriculum-custom__course-body strong/.test(roomSource)
+    && /curriculum-custom__course-remove/.test(roomSource),
+    'custom add controls and course cards receive explicit scoped typography and colors');
   assert(/async function ensureActivePlanUnits\(/.test(roomSource) && /plan unit reconcile/.test(roomSource)
     && /planner-block__label/.test(roomSource),
     'a dropped planner block reconciles the lecture/CPT unit against AMIS');

@@ -535,16 +535,20 @@
       ? 'Choose year and semester'
       : (view.programCode ? 'No curriculum data' : 'Select a program or add your own');
     view.curriculumSelect.append(placeholder);
+
+    const customOption = document.createElement('option');
+    customOption.value = CUSTOM_KEY;
+    customOption.textContent = 'Add your own schedule';
+    customOption.style.color = '#1d4ed8';
+    customOption.style.fontWeight = '800';
+    customOption.style.background = '#eff6ff';
+    view.curriculumSelect.append(customOption);
     for (const entry of groups) {
       const option = document.createElement('option');
       option.value = entry.key;
       option.textContent = entry.label;
       view.curriculumSelect.append(option);
     }
-    const customOption = document.createElement('option');
-    customOption.value = CUSTOM_KEY;
-    customOption.textContent = 'Add your own schedule';
-    view.curriculumSelect.append(customOption);
 
     // Restore the year/semester only after our own reload; a fresh tab or a
     // normal reload starts on the first group.
@@ -559,6 +563,8 @@
       view.curriculumYear = groups[0]?.key || CUSTOM_KEY;
     }
     view.curriculumSelect.value = view.curriculumYear;
+    view.curriculumSelect.style.color = '#292524';
+    view.curriculumSelect.style.fontWeight = '400';
     view.curriculumSelect.disabled = applyLocked();
     const noSelection = !groups.length && !customSubjects.length;
     const customEmpty = view.curriculumYear === CUSTOM_KEY && !customSubjects.length;
@@ -628,10 +634,226 @@
     (document.head || document.documentElement)?.append(style);
   }
 
+  // The curriculum editor is mounted into Room TBA's light DOM, not the
+  // toolbar's shadow root. Its styles must therefore be installed in the
+  // document and scoped to our data attribute. The old shadow-root rules made
+  // these controls look like plain text in the sidebar.
+  function ensureCustomScheduleStyle() {
+    let style = document.getElementById?.('gradesim-custom-schedule-style');
+    if (!style) {
+      style = document.createElement('style');
+      style.id = 'gradesim-custom-schedule-style';
+      (document.head || document.documentElement)?.append(style);
+    }
+    style.textContent = `
+      [data-gradesim-curriculum="true"] *,
+      [data-gradesim-curriculum="true"] *::before,
+      [data-gradesim-curriculum="true"] *::after { box-sizing:border-box; }
+      [data-gradesim-curriculum="true"] .curriculum-bar {
+        display:flex; flex-direction:column; align-items:stretch; gap:7px;
+        width:100%; min-width:0; max-width:100%; padding:9px;
+        border:1px solid #e7e5e4; border-radius:9px; background:#fafaf9;
+        color:#292524; font:13px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;
+        overflow-wrap:anywhere; word-break:normal;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-row {
+        display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center;
+        gap:7px; width:100%; min-width:0; margin:0;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-label {
+        color:#57534e; font:750 10px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;
+        letter-spacing:.045em; text-transform:uppercase; white-space:nowrap;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-select {
+        display:block; width:100%; min-width:0; max-width:100%; height:32px;
+        margin:0; padding:5px 9px; border:1px solid #d6d3d1; border-radius:7px;
+        background:#fff; color:#292524; font:500 12px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;
+        text-overflow:ellipsis; box-shadow:0 1px 2px #00000008;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-select:focus {
+        outline:2px solid #e7c9c9; outline-offset:1px; border-color:#a84646;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-select option { color:#292524; background:#fff; font-weight:400; }
+      [data-gradesim-curriculum="true"] .curriculum-select option[value="__custom__"] {
+        color:#1d4ed8; background:#eff6ff; font-weight:800;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-btn {
+        display:flex; align-items:center; justify-content:flex-start; width:100%;
+        min-width:0; min-height:32px; margin:0; padding:6px 10px;
+        border:1px solid #d6baba; border-radius:7px; background:#fff;
+        color:#7b1113; font:700 12px/1.25 system-ui,-apple-system,"Segoe UI",sans-serif;
+        text-align:left; white-space:normal; cursor:pointer;
+        box-shadow:0 1px 2px #00000005; transition:background-color .15s,border-color .15s;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-btn:hover:not(:disabled) {
+        background:#fdf2f2; border-color:#c99a9a;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-btn:focus-visible,
+      [data-gradesim-curriculum="true"] .curriculum-custom button:focus-visible,
+      [data-gradesim-curriculum="true"] .curriculum-custom input:focus-visible {
+        outline:2px solid #93c5fd; outline-offset:2px;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-btn:disabled {
+        opacity:.52; cursor:not-allowed; box-shadow:none;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-btn--create {
+        justify-content:center; min-height:36px; border-color:#7b1113;
+        background:linear-gradient(135deg,#b45309,#7b1113); color:#fff;
+        font-weight:800; letter-spacing:.01em;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-btn--create:hover:not(:disabled) {
+        background:linear-gradient(135deg,#d97706,#991b1b);
+      }
+      [data-gradesim-curriculum="true"] .curriculum-btn--create:disabled {
+        background:#a8a29e; border-color:#a8a29e;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-btn--browse { margin:0; }
+      [data-gradesim-curriculum="true"] .curriculum-btn--mini {
+        width:auto; min-height:27px; padding:4px 9px; border-radius:999px;
+        background:#fff5f5; color:#991b1b; border-color:#fecaca; font-size:11px;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-codes {
+        display:flex; flex-wrap:wrap; gap:4px; width:100%; min-width:0;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-chip {
+        display:inline-flex; align-items:center; max-width:100%; margin:0;
+        padding:3px 8px; border:1px solid #d6d3d1; border-radius:999px;
+        background:#fff; color:#44403c; font:650 10px/1.25 system-ui,sans-serif;
+        white-space:normal; overflow-wrap:anywhere; cursor:pointer;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-chip:hover:not(:disabled) {
+        border-color:#7b1113; color:#7b1113;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-status {
+        display:block; width:100%; margin:0; color:#166534;
+        font:600 10px/1.35 system-ui,sans-serif; white-space:normal;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-generated {
+        display:flex; flex-direction:column; gap:3px; width:100%; min-width:0;
+        color:#292524; font:11px/1.35 system-ui,sans-serif;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-generated__title {
+        margin-top:3px; color:#7b1113; font-weight:800;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-generated__row {
+        display:flex; align-items:center; justify-content:space-between; gap:6px;
+        min-width:0; padding:4px 0; border-bottom:1px solid #e7e5e4;
+        color:#44403c; font-size:10px; white-space:normal; overflow-wrap:anywhere;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-generated__add {
+        flex:0 0 auto; width:auto; min-height:25px; padding:3px 8px;
+        border:1px solid #d6baba; border-radius:6px; background:#fff;
+        color:#7b1113; font:750 10px/1 system-ui,sans-serif; cursor:pointer;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom {
+        display:flex; flex-direction:column; gap:9px; width:100%; min-width:0;
+        margin:1px 0 2px; padding:11px; border:1px solid #e7e5e4;
+        border-radius:10px; background:#fff; color:#292524;
+        box-shadow:0 2px 8px #0000000a; font:13px/1.4 system-ui,sans-serif;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom[hidden] { display:none !important; }
+      [data-gradesim-curriculum="true"] .curriculum-custom__head {
+        display:flex; align-items:center; gap:8px; min-width:0;
+        padding-bottom:8px; border-bottom:1px solid #f5f5f4;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__head>span:first-child {
+        margin-right:auto; color:#7b1113; font:800 12px/1.25 system-ui,sans-serif;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__count {
+        flex:0 0 auto; padding:3px 8px; border:1px solid #e7e5e4;
+        border-radius:999px; background:#fafaf9; color:#57534e;
+        font:750 10px/1.2 system-ui,sans-serif; white-space:nowrap;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__addrow {
+        display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:stretch;
+        gap:7px; width:100%; min-width:0; margin:0;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__addbox {
+        display:flex; align-items:center; min-width:0; height:36px; padding:0 9px;
+        border:1px solid #d6d3d1; border-radius:8px; background:#fff;
+        box-shadow:inset 0 1px 2px #00000005;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__addbox:focus-within {
+        outline:2px solid #bbf7d0; border-color:#16a34a;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__addbox input {
+        display:block; flex:1 1 auto; min-width:0; width:100%; height:auto; margin:0;
+        padding:0; border:0; border-radius:0; outline:0; background:transparent;
+        box-shadow:none; color:#292524;
+        font:500 12px/1.3 system-ui,-apple-system,"Segoe UI",sans-serif;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__addbox input::placeholder { color:#a8a29e; }
+      [data-gradesim-curriculum="true"] .curriculum-custom__add {
+        display:inline-flex; align-items:center; justify-content:center; width:auto;
+        min-width:58px; height:36px; margin:0; padding:0 13px;
+        border:1px solid #86efac; border-radius:8px; background:#f0fdf4;
+        color:#15803d; font:800 12px/1 system-ui,sans-serif; cursor:pointer;
+        box-shadow:0 1px 2px #00000005;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__add:hover:not(:disabled) {
+        border-color:#4ade80; background:#dcfce7; color:#166534;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__add:disabled { opacity:.48; cursor:not-allowed; }
+      [data-gradesim-curriculum="true"] .curriculum-custom__rows {
+        display:flex; flex-direction:column; gap:7px; width:100%; min-width:0;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__course {
+        display:flex; flex-direction:column; gap:6px; width:100%; min-width:0;
+        margin:0; padding:9px 10px; border:1px solid #e7e5e4;
+        border-radius:9px; background:#fff; color:#292524;
+        box-shadow:0 1px 2px #00000005;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__course-head {
+        display:flex; align-items:center; justify-content:space-between; gap:8px;
+        width:100%; min-width:0; margin:0;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__course-index {
+        color:#78716c; font:italic 600 11px/1.2 system-ui,sans-serif;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__course-remove {
+        display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto;
+        width:auto; min-width:64px; min-height:27px; margin:0; padding:4px 9px;
+        border:1px solid #fecaca; border-radius:6px; background:#fff5f5;
+        color:#b91c1c; font:700 10px/1 system-ui,sans-serif; cursor:pointer;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__course-remove:hover {
+        border-color:#fca5a5; background:#fee2e2;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__course-body {
+        display:flex; flex-direction:column; gap:2px; width:100%; min-width:0;
+        margin:0; padding:0; color:#292524;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__course-body strong {
+        display:block; color:#292524; font:800 12px/1.3 system-ui,sans-serif;
+        overflow-wrap:anywhere;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__course-body span {
+        display:block; width:100%; margin:0; color:#78716c;
+        font:400 10px/1.4 system-ui,sans-serif; white-space:normal;
+        overflow-wrap:anywhere; word-break:normal;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__empty {
+        width:100%; margin:0; padding:10px 8px; border:1px dashed #e7e5e4;
+        border-radius:8px; background:#fafaf9; color:#78716c;
+        font:500 11px/1.45 system-ui,sans-serif; text-align:center;
+      }
+      [data-gradesim-curriculum="true"] .curriculum-custom__status {
+        display:block; width:100%; min-height:16px; margin:0; padding-top:2px;
+        color:#57534e; font:600 10px/1.4 system-ui,sans-serif;
+        white-space:normal; overflow-wrap:anywhere;
+      }
+      @media(max-width:420px) {
+        [data-gradesim-curriculum="true"] .curriculum-custom { padding:9px; }
+        [data-gradesim-curriculum="true"] .curriculum-custom__course { padding:8px; }
+      }
+    `;
+  }
+
   // Move the picker into the sidebar, re-attaching it when the planner re-renders
   // the sidebar. Falls back to the toolbar surface when no anchor is found.
   function mountCurriculum(view) {
     if (!view?.curriculumBar) return;
+    ensureCustomScheduleStyle();
     if (curriculumHost?.isConnected && view.curriculumBar.isConnected) return;
     const anchor = sidebarAnchor();
     if (!anchor) {
@@ -654,6 +876,7 @@
     if (!curriculumHost.isConnected) anchor.node.append?.(curriculumHost);
     curriculumHost.append(view.curriculumBar);
     ensureCurriculumStyle();
+    ensureCustomScheduleStyle();
     installBrowseButton(view);
     hideOriginalBrowseButtons();
     hideSiteCourseChips(curriculumHost);
@@ -2478,7 +2701,12 @@
   // Ask the background for a fresh AMIS class list, then wait for the cache to
   // fill. The fetch and mapping run off the page; this is only a short poll.
   async function refreshClasses(view) {
-    const term = view?.slot?.dataset?.term || cache?.term || null;
+    let storedTerm = '';
+    try { storedTerm = globalThis.localStorage?.getItem?.('active-term-id') || ''; } catch { /* optional */ }
+    const term = view?.slot?.dataset?.term || cache?.term || storedTerm || null;
+    if (!term) {
+      return { ok: false, reason: 'Could not determine the planner term. Choose the term in Room TBA, then try Add again.' };
+    }
     const ready = () => classesForTerm(term).length > 0;
     const started = Date.now();
     let result = null;
@@ -3463,72 +3691,81 @@
       option.value = code;
       view.customDatalist.append(option);
     }
-    if (!view.customRows.childElementCount) resetCustomRows(view, false);
+    resetCustomRows(view, false);
     if (!codes.length) {
-      view.customStatus.textContent = 'Refresh classes from AMIS to search the live subject list.';
+      view.customStatus.textContent = 'Type a subject code and press Add; classes refresh automatically if needed.';
     } else if (!view.customStatus.textContent) {
-      view.customStatus.textContent = 'Type a subject code; GradeSim will pick its section randomly.';
+      view.customStatus.textContent = 'Search a subject code, then press Enter or Add. GradeSim picks the sections randomly.';
     }
     view.curriculumAllButton.disabled = true;
     view.createScheduleButton.disabled = applyLocked() || !view.customSubjects.length;
     if (view.topRevealButton) view.topRevealButton.disabled = applyLocked() || !view.customSubjects.length;
   }
 
-  function resetCustomRows(view, focus = true) {
+  function resetCustomRows(view, focus = false) {
     if (!view?.customRows) return;
     view.customRows.replaceChildren();
+    const catalog = catalogData();
+    const count = view.customSubjects.length;
+    if (!count) {
+      const empty = document.createElement('div');
+      empty.className = 'curriculum-custom__empty';
+      empty.textContent = 'No subjects yet. Type a subject code above to start your own schedule.';
+      view.customRows.append(empty);
+    }
     view.customSubjects.forEach((code, index) => {
       const row = document.createElement('div');
-      row.className = 'curriculum-custom__row';
-      const label = document.createElement('label');
+      row.className = 'curriculum-custom__course';
+      const head = document.createElement('div');
+      head.className = 'curriculum-custom__course-head';
+      const label = document.createElement('span');
+      label.className = 'curriculum-custom__course-index';
       label.textContent = `Input ${index + 1}`;
-      const input = document.createElement('input');
-      input.type = 'text';
-      input.value = code;
-      input.disabled = true;
       const remove = document.createElement('button');
       remove.type = 'button';
+      remove.className = 'curriculum-custom__course-remove';
       remove.textContent = 'Remove';
+      remove.title = `Remove ${code}`;
+      remove.setAttribute('aria-label', `Remove ${code}`);
       remove.addEventListener('click', () => {
         view.customSubjects.splice(index, 1);
         writeCustomSubjects(view);
-        resetCustomRows(view);
+        resetCustomRows(view, true);
         renderCurriculumCodes(view);
         view.customStatus.textContent = `Removed ${code}.`;
         syncLockState();
       });
-      row.append(label, input, remove);
+      head.append(label, remove);
+      const body = document.createElement('div');
+      body.className = 'curriculum-custom__course-body';
+      const strong = document.createElement('strong');
+      strong.textContent = code;
+      const detail = document.createElement('span');
+      detail.textContent = catalog[code]?.title || 'Live AMIS subject';
+      body.append(strong, detail);
+      row.append(head, body);
       view.customRows.append(row);
     });
-    const row = document.createElement('div');
-    row.className = 'curriculum-custom__row';
-    const label = document.createElement('label');
-    label.textContent = `Input ${view.customSubjects.length + 1}`;
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.placeholder = 'e.g. CMSC 100';
-    input.setAttribute('list', view.customDatalist.id);
-    input.autocomplete = 'off';
-    const add = document.createElement('button');
-    add.type = 'button';
-    add.textContent = 'Add';
-    const submit = () => addCustomSubject(view, input.value);
-    add.addEventListener('click', submit);
-    input.addEventListener('keydown', event => {
-      if (event.key !== 'Enter') return;
-      event.preventDefault();
-      submit();
-    });
-    row.append(label, input, add);
-    view.customRows.append(row);
+    if (view.customCount) {
+      view.customCount.textContent = `${count} subject${count === 1 ? '' : 's'}`;
+    }
+    if (view.customInput) {
+      view.customInput.placeholder = `Add subject ${count + 1} — e.g. CMSC 100`;
+    }
+    if (view.customAddButton) {
+      view.customAddButton.disabled = count >= 24;
+    }
+    if (view.customClear) {
+      view.customClear.disabled = count === 0;
+    }
     if (focus) {
-      try { input.focus(); } catch { /* optional */ }
+      try { view.customInput?.focus?.(); } catch { /* optional */ }
     }
   }
 
-  function addCustomSubject(view, value) {
+  async function addCustomSubject(view, value) {
     const code = baseTextCode(value);
-    if (!code) return;
+    if (!code || view.customAdding) return;
     if (view.customSubjects.includes(code)) {
       view.customStatus.textContent = `${code} is already in your custom schedule.`;
       return;
@@ -3537,36 +3774,63 @@
       view.customStatus.textContent = 'Custom schedules are limited to 24 subjects.';
       return;
     }
-    const codes = liveSubjectCodes(view);
-    if (!codes.length) {
-      view.customStatus.textContent = 'Refresh classes from AMIS first.';
+    if (view.refreshing) {
+      view.customStatus.textContent = 'Classes are already refreshing. Try Add again when it finishes.';
       return;
     }
-    if (!codes.includes(code)) {
-      view.customStatus.textContent = `No live section for ${code} this term.`;
-      return;
+    view.customAdding = true;
+    if (view.customAddButton) view.customAddButton.disabled = true;
+    if (view.customInput) view.customInput.disabled = true;
+    try {
+      // The class-cache startup read can still be in flight when the user types
+      // immediately after opening the planner. Let it settle before deciding
+      // that an AMIS refresh is required.
+      if (!liveClasses().length && cacheReady) await cacheReady;
+      let codes = liveSubjectCodes(view);
+      if (!codes.length) {
+        view.customStatus.textContent = `Refreshing classes from AMIS, then adding ${code}…`;
+        let refreshed;
+        view.refreshing = true;
+        try {
+          refreshed = await refreshClasses(view);
+        } catch (error) {
+          refreshed = { ok: false, reason: error?.message || 'Refresh failed.' };
+        } finally {
+          view.refreshing = false;
+        }
+        if (!refreshed?.ok) {
+          view.customStatus.textContent = refreshed?.reason || 'Could not refresh classes from AMIS.';
+          return;
+        }
+        renderCustomSchedule(view);
+        codes = liveSubjectCodes(view);
+        if (!codes.length) {
+          view.customStatus.textContent = 'AMIS returned no live classes for this term.';
+          return;
+        }
+      }
+      if (!codes.includes(code)) {
+        view.customStatus.textContent = `No live section for ${code} this term.`;
+        return;
+      }
+      view.customSubjects.push(code);
+      writeCustomSubjects(view);
+      clearGeneratedSchedule(view);
+      if (view.customInput) view.customInput.value = '';
+      renderCurriculumCodes(view);
+      view.customStatus.textContent = `Added ${code}. Input ${view.customSubjects.length + 1} is ready.`;
+    } finally {
+      view.customAdding = false;
+      if (view.customInput) view.customInput.disabled = false;
+      resetCustomRows(view, true);
+      syncLockState();
     }
-    view.customSubjects.push(code);
-    writeCustomSubjects(view);
-    clearGeneratedSchedule(view);
-    resetCustomRows(view);
-    renderCurriculumCodes(view);
-    view.customStatus.textContent = `Added ${code}. Input ${view.customSubjects.length + 1} is ready.`;
-    syncLockState();
   }
 
   function renderCurriculumCodes(view) {
     if (!view?.curriculumCodes) return;
     view.curriculumCodes.replaceChildren();
-    if (view.curriculumYear === CUSTOM_KEY) {
-      for (const code of view.customSubjects || []) {
-        const chip = document.createElement('span');
-        chip.className = 'curriculum-chip';
-        chip.textContent = code;
-        view.curriculumCodes.append(chip);
-      }
-      return;
-    }
+    if (view.curriculumYear === CUSTOM_KEY) return;
     const groups = Array.isArray(view.curriculumGroups) ? view.curriculumGroups : [];
     const entry = groups.find(item => item.key === view.curriculumYear);
     const tokens = view.showAllSubjects
@@ -3899,7 +4163,7 @@
       const root = slot.attachShadow({ mode: 'closed' }); roots.set(slot, root);
 
       const style = document.createElement('style');
-      style.textContent = `:host{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;width:100%;box-sizing:border-box}.bar-left,.bar-right{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px}.bar-right{margin-left:auto}.refresh-btn{font:inherit;color:inherit;background:transparent;border:1px solid currentColor;border-radius:6px;padding:6px 10px;cursor:pointer}.refresh-btn:disabled{opacity:.55;cursor:not-allowed}.apply-btn{font:inherit;font-size:15px;font-weight:750;color:#fff;background:linear-gradient(135deg,#991b1b,#7b1113);border:1px solid #5c0c0e;border-radius:8px;padding:10px 20px;min-height:42px;cursor:pointer;box-shadow:0 3px 8px rgba(92,12,14,.32)}.apply-btn:hover:not(:disabled){background:#991b1b;box-shadow:0 4px 10px rgba(92,12,14,.38)}.apply-btn:active:not(:disabled){background:#5c0c0e}.apply-btn:disabled{opacity:.55;cursor:not-allowed;box-shadow:none}.refresh-btn:focus-visible,.apply-btn:focus-visible,.modal-btn:focus-visible{outline:3px solid #bd8618;outline-offset:2px}.reveal-top-btn{font:800 11px/1.15 system-ui,sans-serif;letter-spacing:.05em;color:#fff;background:linear-gradient(135deg,#b45309,#7b1113);border:1px solid #7b1113;border-radius:7px;padding:7px 12px;cursor:pointer;box-shadow:0 2px 8px #7b111340;white-space:nowrap}.reveal-top-btn:hover:not(:disabled){background:linear-gradient(135deg,#d97706,#991b1b);box-shadow:0 4px 12px #7b111355}.reveal-top-btn:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}.reveal-top-btn:focus-visible{outline:3px solid #bd8618;outline-offset:2px}.history-btn{font:inherit;font-size:12px;font-weight:650;color:#44403c;background:#fff;border:1px solid #d6d3d1;border-radius:6px;padding:6px 10px;cursor:pointer;white-space:nowrap}.history-btn:hover:not(:disabled){background:#f5f5f4;border-color:#a8a29e}.history-btn:disabled{opacity:.45;cursor:not-allowed}.history-btn:focus-visible{outline:3px solid #bd8618;outline-offset:2px}.curriculum-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;width:100%;margin-top:6px;padding:8px 10px;border:1px solid #e7e5e4;border-radius:8px;background:#fafaf9}.curriculum-label{font-size:12px;font-weight:700;color:#57534e;text-transform:uppercase;letter-spacing:.04em}.curriculum-select{font:inherit;font-size:12px;padding:5px 8px;border:1px solid #d6d3d1;border-radius:6px;background:#fff;color:#292524}.curriculum-btn{font:inherit;font-size:12px;font-weight:650;color:#7b1113;background:#fff;border:1px solid #c9a9a9;border-radius:6px;padding:5px 10px;cursor:pointer;white-space:nowrap}.curriculum-btn:hover:not(:disabled){background:#fdf2f2}.curriculum-btn:disabled{opacity:.5;cursor:not-allowed}.curriculum-codes{display:flex;flex-wrap:wrap;gap:4px;width:100%}.curriculum-chip{font-size:11px;font-weight:650;color:#44403c;background:#fff;border:1px solid #d6d3d1;border-radius:999px;padding:2px 8px;white-space:nowrap}.curriculum-status{font-size:11px;font-weight:600;color:#166534;margin-left:auto}.apply-notice{font-size:12px;font-weight:600;color:#166534;background:#dcfce7;border:1px solid #86efac;border-radius:6px;padding:4px 10px}.apply-notice--error{color:#991b1b;background:#fef2f2;border-color:#dc2626}.modal-backdrop{position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px}.modal-card{max-width:440px;width:100%;background:#fff;color:#292524;border:1px solid #d6d3d1;border-radius:10px;padding:20px;box-shadow:0 12px 32px rgba(0,0,0,.3)}.modal-title{margin:0 0 8px;font-size:16px;font-weight:700;color:#7b1113}.modal-body{margin:0 0 16px;font-size:13px;line-height:1.5;color:#44403c}.modal-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}.modal-btn{font:inherit;font-weight:600;border-radius:6px;padding:7px 14px;cursor:pointer}.modal-btn--cancel{background:#fff;color:#292524;border:1px solid #d6d3d1}.modal-btn--confirm{background:#7b1113;color:#fff;border:1px solid #5c0c0e}.modal-btn--danger{background:#fff;color:#991b1b;border:1px solid #dc2626}.lock-overlay{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:24px;background-color:rgba(123,17,19,.28);background-image:linear-gradient(to right,rgba(220,38,38,.5) 1px,transparent 1px),linear-gradient(to bottom,rgba(220,38,38,.5) 1px,transparent 1px);background-size:24px 24px;cursor:wait;user-select:none;pointer-events:all}.lock-message{max-width:520px;padding:20px 28px;border:2px solid #dc2626;border-radius:10px;background:#7b1113;color:#fff;font-size:16px;font-weight:700;line-height:1.5;text-align:center;box-shadow:0 10px 30px rgba(0,0,0,.45)}.lock-card{display:flex;flex-direction:column;align-items:center;gap:12px;max-width:560px}.lock-unlock{font:inherit;font-size:13px;font-weight:650;color:#7b1113;background:#fff;border:1px solid #fff;border-radius:8px;padding:8px 16px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.25)}.lock-unlock:hover{background:#fdf2f2}.curriculum-btn--create{color:#fff;background:linear-gradient(135deg,#b45309,#7b1113);border-color:#7b1113;font-weight:800;letter-spacing:.03em;box-shadow:0 2px 8px #7b111340}.curriculum-btn--create:hover:not(:disabled){background:linear-gradient(135deg,#d97706,#991b1b);box-shadow:0 4px 12px #7b111355}.curriculum-btn--create:disabled{background:#a8a29e;border-color:#a8a29e;color:#fff}.curriculum-btn--mini{padding:3px 8px;font-size:11px}.curriculum-custom{display:flex;flex-direction:column;gap:6px;width:100%;padding:8px;border:1px dashed #c9a9a9;border-radius:7px;background:#fff7ed}.curriculum-custom__head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:800;color:#7b1113}.curriculum-custom__rows{display:flex;flex-direction:column;gap:5px}.curriculum-custom__row{display:flex;align-items:center;gap:6px}.curriculum-custom__row label{min-width:54px;font-size:11px;font-weight:700;color:#57534e}.curriculum-custom__row input{flex:1;min-width:0;font:inherit;font-size:12px;padding:4px 7px;border:1px solid #d6d3d1;border-radius:5px;background:#fff;color:#292524}.curriculum-custom__row input:disabled{background:#f5f5f4;color:#7b1113;font-weight:700}.curriculum-custom__row button{font:inherit;font-size:11px;font-weight:700;color:#7b1113;background:#fff;border:1px solid #c9a9a9;border-radius:5px;padding:4px 7px;cursor:pointer}.curriculum-custom__status{font-size:11px;font-weight:600;color:#57534e;min-height:14px}.create-warning{font:600 13px/1.55 system-ui,sans-serif;color:#7b1113}.create-warning strong{display:block;margin-bottom:4px;font:900 16px/1.2 system-ui,sans-serif;letter-spacing:.04em;color:#991b1b}.create-warning em{font-style:italic;font-weight:900;color:#b45309}.reveal-backdrop{position:fixed;inset:0;z-index:2147483644;background:radial-gradient(circle at 50% 30%,#3b0a0c 0,#09090b 58%,#000 100%);display:flex;align-items:center;justify-content:center;padding:18px;pointer-events:all;overflow:auto}.reveal-card{width:min(940px,96vw);max-height:92vh;overflow:auto;border:2px solid #d97706;border-radius:16px;background:linear-gradient(160deg,#1c1917,#292524);color:#fff;box-shadow:0 24px 80px #000,0 0 0 1px #f59e0b55,0 0 40px #b4530955;padding:22px}.reveal-kicker{font:800 12px/1.2 system-ui,sans-serif;letter-spacing:.18em;color:#fbbf24;text-transform:uppercase;text-align:center}.reveal-headline{margin:8px 0 10px;font:900 26px/1.15 system-ui,sans-serif;text-align:center;color:#fff;text-transform:uppercase;text-shadow:0 2px 18px #f59e0b55}.reveal-sub{text-align:center;color:#fde68a;font:600 13px/1.45 system-ui,sans-serif}.reveal-warning{margin:10px auto 4px;max-width:820px;text-align:center;color:#fde68a;font:600 13px/1.5 system-ui,sans-serif}.reveal-warning strong{display:block;color:#fbbf24;font:900 16px/1.2 system-ui,sans-serif;letter-spacing:.08em;margin-bottom:3px}.reveal-warning em{font-style:italic;font-weight:900;color:#fff}.reveal-schedule-image{display:block;width:100%;max-height:44vh;object-fit:contain;margin:10px auto 4px;border:1px solid #f59e0b66;border-radius:10px;background:#fff;box-shadow:0 12px 32px #0008}.reveal-meta{margin:4px 0 8px;text-align:center;color:#a8a29e;font:600 11px/1.35 system-ui,sans-serif}.reveal-verdict{margin:14px auto;max-width:760px;padding:10px 14px;border-radius:10px;text-align:center;font:800 14px/1.4 system-ui,sans-serif}.reveal-verdict--clean{background:#052e16;border:1px solid #10b981;color:#bbf7d0;box-shadow:0 0 22px #10b98133}.reveal-verdict--chaos{background:#4c0519;border:1px solid #f43f5e;color:#ffe4e6;box-shadow:0 0 22px #f43f5e33}.reveal-grid-preview{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:7px;margin:14px 0;max-height:34vh;overflow:auto;padding:2px}.reveal-course{padding:7px 9px;border-radius:7px;background:#0c0a09;border:1px solid #44403c;font:600 12px/1.35 system-ui,sans-serif}.reveal-course strong{color:#fbbf24}.reveal-course span{display:block;color:#d6d3d1;font-size:11px}.reveal-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:16px}.reveal-btn{font:800 13px/1.2 system-ui,sans-serif;border-radius:8px;padding:10px 16px;cursor:pointer;border:1px solid #57534e;background:#fff;color:#292524}.reveal-btn--download{background:linear-gradient(135deg,#f59e0b,#b45309);border-color:#b45309;color:#fff;text-decoration:none;display:inline-flex;align-items:center}.reveal-btn--apply{background:#fff;color:#7b1113;border-color:#fca5a5}.reveal-btn--ghost{background:transparent;color:#fde68a;border-color:#a16207}.reveal-btn:hover{filter:brightness(1.08)}.reveal-btn:disabled{opacity:.5;cursor:not-allowed}.reveal-stage{position:fixed;inset:0;z-index:2147483644;display:flex;align-items:center;justify-content:center;padding:20px;background:radial-gradient(circle at 50% 25%,#4c0519 0,#18181b 55%,#000 100%);color:#fff;overflow:hidden}.reveal-stage:before{content:"";position:absolute;inset:-30%;background:conic-gradient(from 0deg,transparent 0deg,#f59e0b22 40deg,transparent 80deg,#dc262622 150deg,transparent 200deg);animation:gradesim-reveal-spin 8s linear infinite}.reveal-stage:after{content:"";position:absolute;inset:0;pointer-events:none;background-image:repeating-linear-gradient(0deg,#ffffff06 0 1px,transparent 1px 4px),linear-gradient(#f59e0b0b 1px,transparent 1px),linear-gradient(90deg,#f59e0b0b 1px,transparent 1px);background-size:auto,52px 52px,52px 52px;animation:gradesim-reveal-scan 2.6s linear infinite;mix-blend-mode:screen}.reveal-stage--climax{animation:gradesim-reveal-flash .45s ease-out}.reveal-countdown{height:64px;margin:6px 0 0;font:900 64px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:#fbbf24;text-shadow:0 0 30px #f59e0b,0 0 70px #ef4444;letter-spacing:.08em}.reveal-stage__card{position:relative;z-index:1;width:min(720px,94vw);text-align:center;border:1px solid #f59e0b66;border-radius:18px;background:#0c0a09dd;padding:26px;box-shadow:0 22px 90px #000,inset 0 0 50px #f59e0b12;animation:gradesim-reveal-pulse 1.5s ease-in-out infinite}.reveal-stage__kicker{font:900 12px/1.2 system-ui,sans-serif;letter-spacing:.2em;color:#fbbf24}.reveal-stage__title{margin:10px 0 4px;font:900 28px/1.15 system-ui,sans-serif;text-transform:uppercase;color:#fff;text-shadow:0 0 24px #f59e0b88}.reveal-stage__status{min-height:22px;margin:12px 0;font:700 14px/1.4 system-ui,sans-serif;color:#fde68a}.reveal-reel{display:flex;flex-direction:column;gap:6px;margin:16px auto;width:min(430px,88vw);padding:12px;border-radius:10px;background:#000;border:1px solid #f59e0b55;box-shadow:inset 0 0 30px #f59e0b18}.reveal-reel__line{font:800 18px/1.25 ui-monospace,SFMono-Regular,Menlo,monospace;color:#fbbf24;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;letter-spacing:.04em}.reveal-reel__line:nth-child(2){color:#f97316;opacity:.85}.reveal-reel__line:nth-child(3){color:#fb923c;opacity:.55}.reveal-progress{height:10px;border-radius:999px;background:#292524;border:1px solid #57534e;overflow:hidden;margin:16px 0}.reveal-progress span{display:block;height:100%;width:0;background:linear-gradient(90deg,#dc2626,#f59e0b,#fde68a);box-shadow:0 0 18px #f59e0b;transition:width .25s ease}.reveal-stage__skip{margin-top:6px;font:700 12px/1.2 system-ui,sans-serif;background:transparent;color:#e7e5e4;border:1px solid #57534e;border-radius:7px;padding:7px 12px;cursor:pointer}.reveal-stage__skip:hover{background:#292524}@keyframes gradesim-reveal-spin{to{transform:rotate(360deg)}}@keyframes gradesim-reveal-pulse{0%,100%{box-shadow:0 22px 90px #000,inset 0 0 50px #f59e0b12,0 0 0 1px #f59e0b22}50%{box-shadow:0 22px 110px #000,inset 0 0 70px #f59e0b22,0 0 28px #f59e0b33}}@keyframes gradesim-reveal-scan{to{background-position:0 4px,0 52px,52px 0}}@keyframes gradesim-reveal-flash{0%{filter:brightness(1)}18%{filter:brightness(2.6);background:#fff}38%{filter:brightness(1.4);background:#fef3c7}100%{filter:brightness(1)}}@media(max-width:640px){.reveal-headline{font-size:20px}.reveal-stage__title{font-size:22px}.reveal-card{padding:16px}}[hidden]{display:none!important}`;
+      style.textContent = `:host{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;width:100%;box-sizing:border-box}.bar-left,.bar-right{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px}.bar-right{margin-left:auto}.refresh-btn{font:inherit;color:inherit;background:transparent;border:1px solid currentColor;border-radius:6px;padding:6px 10px;cursor:pointer}.refresh-btn:disabled{opacity:.55;cursor:not-allowed}.apply-btn{font:inherit;font-size:15px;font-weight:750;color:#fff;background:linear-gradient(135deg,#991b1b,#7b1113);border:1px solid #5c0c0e;border-radius:8px;padding:10px 20px;min-height:42px;cursor:pointer;box-shadow:0 3px 8px rgba(92,12,14,.32)}.apply-btn:hover:not(:disabled){background:#991b1b;box-shadow:0 4px 10px rgba(92,12,14,.38)}.apply-btn:active:not(:disabled){background:#5c0c0e}.apply-btn:disabled{opacity:.55;cursor:not-allowed;box-shadow:none}.refresh-btn:focus-visible,.apply-btn:focus-visible,.modal-btn:focus-visible{outline:3px solid #bd8618;outline-offset:2px}.reveal-top-btn{font:800 11px/1.15 system-ui,sans-serif;letter-spacing:.05em;color:#fff;background:linear-gradient(135deg,#b45309,#7b1113);border:1px solid #7b1113;border-radius:7px;padding:7px 12px;cursor:pointer;box-shadow:0 2px 8px #7b111340;white-space:nowrap}.reveal-top-btn:hover:not(:disabled){background:linear-gradient(135deg,#d97706,#991b1b);box-shadow:0 4px 12px #7b111355}.reveal-top-btn:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}.reveal-top-btn:focus-visible{outline:3px solid #bd8618;outline-offset:2px}.history-btn{font:inherit;font-size:12px;font-weight:650;color:#44403c;background:#fff;border:1px solid #d6d3d1;border-radius:6px;padding:6px 10px;cursor:pointer;white-space:nowrap}.history-btn:hover:not(:disabled){background:#f5f5f4;border-color:#a8a29e}.history-btn:disabled{opacity:.45;cursor:not-allowed}.history-btn:focus-visible{outline:3px solid #bd8618;outline-offset:2px}.curriculum-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;width:100%;margin-top:6px;padding:8px 10px;border:1px solid #e7e5e4;border-radius:8px;background:#fafaf9}.curriculum-label{font-size:12px;font-weight:700;color:#57534e;text-transform:uppercase;letter-spacing:.04em}.curriculum-select{font:inherit;font-size:12px;padding:5px 8px;border:1px solid #d6d3d1;border-radius:6px;background:#fff;color:#292524}.curriculum-select option[value="__custom__"]{color:#1d4ed8;font-weight:800;background:#eff6ff}.curriculum-btn{font:inherit;font-size:12px;font-weight:650;color:#7b1113;background:#fff;border:1px solid #c9a9a9;border-radius:6px;padding:5px 10px;cursor:pointer;white-space:nowrap}.curriculum-btn:hover:not(:disabled){background:#fdf2f2}.curriculum-btn:disabled{opacity:.5;cursor:not-allowed}.curriculum-codes{display:flex;flex-wrap:wrap;gap:4px;width:100%}.curriculum-chip{font-size:11px;font-weight:650;color:#44403c;background:#fff;border:1px solid #d6d3d1;border-radius:999px;padding:2px 8px;white-space:nowrap}.curriculum-status{font-size:11px;font-weight:600;color:#166534;margin-left:auto}.apply-notice{font-size:12px;font-weight:600;color:#166534;background:#dcfce7;border:1px solid #86efac;border-radius:6px;padding:4px 10px}.apply-notice--error{color:#991b1b;background:#fef2f2;border-color:#dc2626}.modal-backdrop{position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px}.modal-card{max-width:440px;width:100%;background:#fff;color:#292524;border:1px solid #d6d3d1;border-radius:10px;padding:20px;box-shadow:0 12px 32px rgba(0,0,0,.3)}.modal-title{margin:0 0 8px;font-size:16px;font-weight:700;color:#7b1113}.modal-body{margin:0 0 16px;font-size:13px;line-height:1.5;color:#44403c}.modal-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}.modal-btn{font:inherit;font-weight:600;border-radius:6px;padding:7px 14px;cursor:pointer}.modal-btn--cancel{background:#fff;color:#292524;border:1px solid #d6d3d1}.modal-btn--confirm{background:#7b1113;color:#fff;border:1px solid #5c0c0e}.modal-btn--danger{background:#fff;color:#991b1b;border:1px solid #dc2626}.lock-overlay{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:24px;background-color:rgba(123,17,19,.28);background-image:linear-gradient(to right,rgba(220,38,38,.5) 1px,transparent 1px),linear-gradient(to bottom,rgba(220,38,38,.5) 1px,transparent 1px);background-size:24px 24px;cursor:wait;user-select:none;pointer-events:all}.lock-message{max-width:520px;padding:20px 28px;border:2px solid #dc2626;border-radius:10px;background:#7b1113;color:#fff;font-size:16px;font-weight:700;line-height:1.5;text-align:center;box-shadow:0 10px 30px rgba(0,0,0,.45)}.lock-card{display:flex;flex-direction:column;align-items:center;gap:12px;max-width:560px}.lock-unlock{font:inherit;font-size:13px;font-weight:650;color:#7b1113;background:#fff;border:1px solid #fff;border-radius:8px;padding:8px 16px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.25)}.lock-unlock:hover{background:#fdf2f2}.curriculum-btn--create{color:#fff;background:linear-gradient(135deg,#b45309,#7b1113);border-color:#7b1113;font-weight:800;letter-spacing:.03em;box-shadow:0 2px 8px #7b111340}.curriculum-btn--create:hover:not(:disabled){background:linear-gradient(135deg,#d97706,#991b1b);box-shadow:0 4px 12px #7b111355}.curriculum-btn--create:disabled{background:#a8a29e;border-color:#a8a29e;color:#fff}.curriculum-btn--mini{padding:3px 8px;font-size:11px}.curriculum-custom__head .curriculum-btn--mini{padding:4px 10px;border-radius:999px;color:#991b1b;border-color:#fecaca;background:#fff5f5}.curriculum-custom__head .curriculum-btn--mini:hover:not(:disabled){background:#fee2e2}.curriculum-custom{display:flex;flex-direction:column;gap:8px;width:100%;padding:11px;border:1px solid #e7e5e4;border-radius:10px;background:#fff;box-shadow:0 2px 8px #0000000a}.curriculum-custom__head{display:flex;align-items:center;gap:8px;padding-bottom:7px;border-bottom:1px solid #f5f5f4}.curriculum-custom__head>span:first-child{font-size:12px;font-weight:800;color:#7b1113;letter-spacing:.01em;margin-right:auto}.curriculum-custom__count{font-size:10px;font-weight:800;color:#57534e;background:#f5f5f4;border:1px solid #e7e5e4;border-radius:999px;padding:2px 7px;white-space:nowrap}.curriculum-custom__addrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:7px;align-items:stretch}.curriculum-custom__addbox{display:flex;align-items:center;min-width:0;height:36px;padding:0 9px;border:1px solid #d6d3d1;border-radius:8px;background:#fff;box-shadow:inset 0 1px 2px #00000005}.curriculum-custom__addbox:focus-within{outline:2px solid #bbf7d0;border-color:#16a34a}.curriculum-custom__addbox input{flex:1;min-width:0;border:0;outline:0;background:transparent;font:inherit;font-size:12px;color:#292524;padding:0}.curriculum-custom__addrow .curriculum-custom__add{height:36px;font:800 12px/1 system-ui,sans-serif;color:#15803d;background:#f0fdf4;border:1px solid #86efac;border-radius:8px;padding:0 14px;cursor:pointer;box-shadow:0 1px 2px #00000005}.curriculum-custom__addrow .curriculum-custom__add:hover:not(:disabled){background:#dcfce7;border-color:#4ade80;color:#166534}.curriculum-custom__addrow .curriculum-custom__add:disabled{opacity:.45;cursor:not-allowed}.curriculum-custom__rows{display:flex;flex-direction:column;gap:6px}.curriculum-custom__course{display:flex;flex-direction:column;gap:7px;padding:9px 10px;border:1px solid #e7e5e4;border-radius:9px;background:#fff;box-shadow:0 1px 2px #00000005}.curriculum-custom__course-head{display:flex;align-items:center;justify-content:space-between;gap:8px}.curriculum-custom__course-index{font-size:11px;font-style:italic;font-weight:600;color:#78716c}.curriculum-custom__course-remove{font:700 10px/1 system-ui,sans-serif;color:#b91c1c;background:#fff5f5;border:1px solid #fecaca;border-radius:6px;padding:5px 8px;cursor:pointer}.curriculum-custom__course-remove:hover{background:#fee2e2;border-color:#fca5a5}.curriculum-custom__course-body{display:flex;flex-direction:column;gap:1px;min-width:0}.curriculum-custom__course-body strong{font-size:12px;font-weight:800;color:#292524;letter-spacing:.01em}.curriculum-custom__course-body span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:10px;font-weight:500;line-height:1.35;color:#78716c}.curriculum-custom__empty{padding:10px 8px;border:1px dashed #e7e5e4;border-radius:8px;background:#fafaf9;text-align:center;font-size:11px;font-weight:500;line-height:1.4;color:#78716c}.curriculum-custom__status{font-size:11px;font-weight:600;line-height:1.35;color:#57534e;min-height:16px;padding-top:2px}.create-warning{font:600 13px/1.55 system-ui,sans-serif;color:#7b1113}.create-warning strong{display:block;margin-bottom:4px;font:900 16px/1.2 system-ui,sans-serif;letter-spacing:.04em;color:#991b1b}.create-warning em{font-style:italic;font-weight:900;color:#b45309}.reveal-backdrop{position:fixed;inset:0;z-index:2147483644;background:radial-gradient(circle at 50% 30%,#3b0a0c 0,#09090b 58%,#000 100%);display:flex;align-items:center;justify-content:center;padding:18px;pointer-events:all;overflow:auto}.reveal-card{width:min(940px,96vw);max-height:92vh;overflow:auto;border:2px solid #d97706;border-radius:16px;background:linear-gradient(160deg,#1c1917,#292524);color:#fff;box-shadow:0 24px 80px #000,0 0 0 1px #f59e0b55,0 0 40px #b4530955;padding:22px}.reveal-kicker{font:800 12px/1.2 system-ui,sans-serif;letter-spacing:.18em;color:#fbbf24;text-transform:uppercase;text-align:center}.reveal-headline{margin:8px 0 10px;font:900 26px/1.15 system-ui,sans-serif;text-align:center;color:#fff;text-transform:uppercase;text-shadow:0 2px 18px #f59e0b55}.reveal-sub{text-align:center;color:#fde68a;font:600 13px/1.45 system-ui,sans-serif}.reveal-warning{margin:10px auto 4px;max-width:820px;text-align:center;color:#fde68a;font:600 13px/1.5 system-ui,sans-serif}.reveal-warning strong{display:block;color:#fbbf24;font:900 16px/1.2 system-ui,sans-serif;letter-spacing:.08em;margin-bottom:3px}.reveal-warning em{font-style:italic;font-weight:900;color:#fff}.reveal-schedule-image{display:block;width:100%;max-height:44vh;object-fit:contain;margin:10px auto 4px;border:1px solid #f59e0b66;border-radius:10px;background:#fff;box-shadow:0 12px 32px #0008}.reveal-meta{margin:4px 0 8px;text-align:center;color:#a8a29e;font:600 11px/1.35 system-ui,sans-serif}.reveal-verdict{margin:14px auto;max-width:760px;padding:10px 14px;border-radius:10px;text-align:center;font:800 14px/1.4 system-ui,sans-serif}.reveal-verdict--clean{background:#052e16;border:1px solid #10b981;color:#bbf7d0;box-shadow:0 0 22px #10b98133}.reveal-verdict--chaos{background:#4c0519;border:1px solid #f43f5e;color:#ffe4e6;box-shadow:0 0 22px #f43f5e33}.reveal-grid-preview{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:7px;margin:14px 0;max-height:34vh;overflow:auto;padding:2px}.reveal-course{padding:7px 9px;border-radius:7px;background:#0c0a09;border:1px solid #44403c;font:600 12px/1.35 system-ui,sans-serif}.reveal-course strong{color:#fbbf24}.reveal-course span{display:block;color:#d6d3d1;font-size:11px}.reveal-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:16px}.reveal-btn{font:800 13px/1.2 system-ui,sans-serif;border-radius:8px;padding:10px 16px;cursor:pointer;border:1px solid #57534e;background:#fff;color:#292524}.reveal-btn--download{background:linear-gradient(135deg,#f59e0b,#b45309);border-color:#b45309;color:#fff;text-decoration:none;display:inline-flex;align-items:center}.reveal-btn--apply{background:#fff;color:#7b1113;border-color:#fca5a5}.reveal-btn--ghost{background:transparent;color:#fde68a;border-color:#a16207}.reveal-btn:hover{filter:brightness(1.08)}.reveal-btn:disabled{opacity:.5;cursor:not-allowed}.reveal-stage{position:fixed;inset:0;z-index:2147483644;display:flex;align-items:center;justify-content:center;padding:20px;background:radial-gradient(circle at 50% 25%,#4c0519 0,#18181b 55%,#000 100%);color:#fff;overflow:hidden}.reveal-stage:before{content:"";position:absolute;inset:-30%;background:conic-gradient(from 0deg,transparent 0deg,#f59e0b22 40deg,transparent 80deg,#dc262622 150deg,transparent 200deg);animation:gradesim-reveal-spin 8s linear infinite}.reveal-stage:after{content:"";position:absolute;inset:0;pointer-events:none;background-image:repeating-linear-gradient(0deg,#ffffff06 0 1px,transparent 1px 4px),linear-gradient(#f59e0b0b 1px,transparent 1px),linear-gradient(90deg,#f59e0b0b 1px,transparent 1px);background-size:auto,52px 52px,52px 52px;animation:gradesim-reveal-scan 2.6s linear infinite;mix-blend-mode:screen}.reveal-stage--climax{animation:gradesim-reveal-flash .45s ease-out}.reveal-countdown{height:64px;margin:6px 0 0;font:900 64px/1 ui-monospace,SFMono-Regular,Menlo,monospace;color:#fbbf24;text-shadow:0 0 30px #f59e0b,0 0 70px #ef4444;letter-spacing:.08em}.reveal-stage__card{position:relative;z-index:1;width:min(720px,94vw);text-align:center;border:1px solid #f59e0b66;border-radius:18px;background:#0c0a09dd;padding:26px;box-shadow:0 22px 90px #000,inset 0 0 50px #f59e0b12;animation:gradesim-reveal-pulse 1.5s ease-in-out infinite}.reveal-stage__kicker{font:900 12px/1.2 system-ui,sans-serif;letter-spacing:.2em;color:#fbbf24}.reveal-stage__title{margin:10px 0 4px;font:900 28px/1.15 system-ui,sans-serif;text-transform:uppercase;color:#fff;text-shadow:0 0 24px #f59e0b88}.reveal-stage__status{min-height:22px;margin:12px 0;font:700 14px/1.4 system-ui,sans-serif;color:#fde68a}.reveal-reel{display:flex;flex-direction:column;gap:6px;margin:16px auto;width:min(430px,88vw);padding:12px;border-radius:10px;background:#000;border:1px solid #f59e0b55;box-shadow:inset 0 0 30px #f59e0b18}.reveal-reel__line{font:800 18px/1.25 ui-monospace,SFMono-Regular,Menlo,monospace;color:#fbbf24;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;letter-spacing:.04em}.reveal-reel__line:nth-child(2){color:#f97316;opacity:.85}.reveal-reel__line:nth-child(3){color:#fb923c;opacity:.55}.reveal-progress{height:10px;border-radius:999px;background:#292524;border:1px solid #57534e;overflow:hidden;margin:16px 0}.reveal-progress span{display:block;height:100%;width:0;background:linear-gradient(90deg,#dc2626,#f59e0b,#fde68a);box-shadow:0 0 18px #f59e0b;transition:width .25s ease}.reveal-stage__skip{margin-top:6px;font:700 12px/1.2 system-ui,sans-serif;background:transparent;color:#e7e5e4;border:1px solid #57534e;border-radius:7px;padding:7px 12px;cursor:pointer}.reveal-stage__skip:hover{background:#292524}@keyframes gradesim-reveal-spin{to{transform:rotate(360deg)}}@keyframes gradesim-reveal-pulse{0%,100%{box-shadow:0 22px 90px #000,inset 0 0 50px #f59e0b12,0 0 0 1px #f59e0b22}50%{box-shadow:0 22px 110px #000,inset 0 0 70px #f59e0b22,0 0 28px #f59e0b33}}@keyframes gradesim-reveal-scan{to{background-position:0 4px,0 52px,52px 0}}@keyframes gradesim-reveal-flash{0%{filter:brightness(1)}18%{filter:brightness(2.6);background:#fff}38%{filter:brightness(1.4);background:#fef3c7}100%{filter:brightness(1)}}@media(max-width:640px){.reveal-headline{font-size:20px}.reveal-stage__title{font-size:22px}.reveal-card{padding:16px}}[hidden]{display:none!important}`;
 
       const leftGroup = document.createElement('div');
       leftGroup.className = 'bar-left';
@@ -4096,11 +4360,29 @@
       customHead.className = 'curriculum-custom__head';
       const customTitle = document.createElement('span');
       customTitle.textContent = 'Add your own schedule';
+      const customCount = document.createElement('span');
+      customCount.className = 'curriculum-custom__count';
+      customCount.textContent = '0 subjects';
       const customClear = document.createElement('button');
       customClear.type = 'button';
       customClear.className = 'curriculum-btn curriculum-btn--mini';
       customClear.textContent = 'Clear';
-      customHead.append(customTitle, customClear);
+      customHead.append(customTitle, customCount, customClear);
+      const customAdd = document.createElement('div');
+      customAdd.className = 'curriculum-custom__addrow';
+      const customInput = document.createElement('input');
+      customInput.type = 'search';
+      customInput.placeholder = 'Add subject 1 — e.g. CMSC 100';
+      customInput.autocomplete = 'off';
+      customInput.setAttribute('data-gradesim-custom-input', 'true');
+      const customAddBox = document.createElement('div');
+      customAddBox.className = 'curriculum-custom__addbox';
+      customAddBox.append(customInput);
+      const customAddButton = document.createElement('button');
+      customAddButton.type = 'button';
+      customAddButton.className = 'curriculum-custom__add';
+      customAddButton.textContent = 'Add';
+      customAdd.append(customAddBox, customAddButton);
       const customRows = document.createElement('div');
       customRows.className = 'curriculum-custom__rows';
       const customStatus = document.createElement('div');
@@ -4108,7 +4390,8 @@
       customStatus.setAttribute('role', 'status');
       const customDatalist = document.createElement('datalist');
       customDatalist.id = `gradesim-custom-subjects-${Date.now()}`;
-      customSchedule.append(customHead, customRows, customStatus, customDatalist);
+      customInput.setAttribute('list', customDatalist.id);
+      customSchedule.append(customHead, customAdd, customRows, customStatus, customDatalist);
 
       const curriculumStatus = document.createElement('span');
       curriculumStatus.className = 'curriculum-status';
@@ -4145,7 +4428,12 @@
         customRows,
         customStatus,
         customDatalist,
+        customInput,
+        customAddButton,
+        customCount,
+        customClear,
         customSubjects: readCustomSubjects(),
+        customAdding: false,
         curriculumYear: '',
         curriculumGroups: [],
         programCode: '',
@@ -4198,12 +4486,14 @@
       curriculumSelect.addEventListener('change', () => {
         view.curriculumYear = curriculumSelect.value;
         view.showAllSubjects = false;
+        curriculumSelect.style.color = '#292524';
+        curriculumSelect.style.fontWeight = '400';
         writeSession(YEAR_SESSION_KEY, view.curriculumYear);
         clearGeneratedSchedule(view);
         renderCurriculumCodes(view);
         renderCustomSchedule(view);
         view.curriculumStatus.textContent = view.curriculumYear === CUSTOM_KEY
-          ? 'Add your subjects below, then press Create or Predict.'
+          ? ''
           : 'Curriculum changed. Press Create a Schedule.';
         syncLockState();
       });
@@ -4213,11 +4503,23 @@
       });
       customClear.addEventListener('click', () => {
         view.customSubjects = [];
+        if (view.customInput) view.customInput.value = '';
         writeCustomSubjects(view);
-        resetCustomRows(view);
+        resetCustomRows(view, true);
         renderCurriculumCodes(view);
         view.customStatus.textContent = 'Custom schedule cleared.';
         syncLockState();
+      });
+      const submitCustomSubject = () => {
+        addCustomSubject(view, view.customInput.value).catch(error => {
+          view.customStatus.textContent = error?.message || 'Could not add that subject.';
+        });
+      };
+      customAddButton.addEventListener('click', submitCustomSubject);
+      customInput.addEventListener('keydown', event => {
+        if (event.key !== 'Enter') return;
+        event.preventDefault();
+        submitCustomSubject();
       });
       createScheduleButton.addEventListener('click', () => { requestCreateSchedule(view, curriculumSelect.value); });
       topRevealButton.addEventListener('click', () => {
