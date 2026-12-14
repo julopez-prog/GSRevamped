@@ -53,6 +53,14 @@ no status text, toast, or blocking wait; the engine builds from the current
 cache and the next run/repair sees the fresh list. The generated schedule is not
 held back by the refresh.
 
+The explicit **Refresh classes from AMIS** button and the automatic no-cache
+refresh cover the timetable with the same red grid as Apply to AMIS, the
+message `PLEASE WAIT FOR THE CLASSES TO REFRESH`, and a live stopwatch. The
+overlay follows the grid bounds and is removed when the refresh reports
+`done` or `error`. When the refresh finishes, the plan is reconciled with
+AMIS's section links; only the plan's courses are compared, and the plan is
+never rebuilt from scratch.
+
 The full list is **not** written to AMIS `localStorage`: the compact cache is
 about 7.8 MB, `localStorage` is typically limited to ~5 MB per origin, and it is
 not readable by the background worker or the Room TBA origin. `chrome.storage`
@@ -91,12 +99,27 @@ CPT components use the same rule: `ABE 52 B2C` and `B1C` are alternatives under
 `ABE 52 B`, never standalone subjects. Grouping uses AMIS's explicit `parent`
 link first and the section-name pattern as a fallback. The compact pattern is
 greedy so `CD11C` belongs to `CD1`, not to a non-existent `CD` lecture. A parent
-from another term is never attached to a child in this term.
+from another term is never attached to a child in this term. The planner,
+the schedule engine and Apply validation all use the same
+`GradeSimAmis.sectionUnit`; the planner previously had its own copy that did
+not recognise `B2C`, which is why the fix could still miss in the grid.
 
 Room TBA's own Add recognises `A-1L` but not a CPT name such as `B2C`, so it
 can record only the CPT. GradeSim checks for the exact lecture after the Add
 pass; when it is missing, it writes the full offering (lecture + CPT) into the
 plan and reloads once. The generated row's manual **Add** uses the same check.
+
+Room TBA's drag also replaces the whole course with the dragged offering rows.
+Because its parent rule does not recognise `B2C`, dragging the lecture can drop
+the CPT, and dragging the CPT can drop the lecture. After a pointer drop,
+GradeSim compares the plan with the AMIS cache and reconciles only the affected
+units: a missing lecture is added, a missing child is restored (the previous
+child first, otherwise the first AMIS alternative), and extra child
+alternatives are removed. The plan is never rebuilt from scratch. Room TBA's
+Svelte store does not listen to storage events, so a changed reconcile writes
+the plan and reloads the planner frame once to hydrate it. The same reconcile
+runs after a class refresh, so AMIS's `parent` links win over Room TBA's
+grouping.
 
 ## Apply validation
 
@@ -183,7 +206,9 @@ from the UPLB programme database in `curriculum.js`:
 - Every other programme is grouped from its own `majorCourse` year/semester
   data, e.g. `BSMATH` → `1st Year — 1st Sem`, `1st Year — 2nd Sem`, `…`.
 
-Both dropdowns start empty: nothing is listed until a programme is actually
+A new AMIS tab starts on the saved programme default; a reload keeps the tab’s
+session choice. The curriculum dropdown then lists that programme’s groups.
+When no default or session choice exists, both start empty until a programme is
 selected in **Your program**. **Display All Subjects** then lists every subject
 of the chosen programme.
 
@@ -194,6 +219,22 @@ it into the plan, and pushes the previous plan onto the undo stack. Overlapping
 sections are still placed; the planner shows the overlap. `GE` and `ELECTIVE`
 pills are labels, not buttons — Create a Schedule fills those roles. If AMIS
 section data has not arrived yet, the row says so instead of placing anything.
+
+## Undo and Create a Schedule
+
+Create a Schedule is one history entry. While the tab is cleared, sections are
+pressed and conflicts are repaired, history recording is suspended. The final
+plan is committed once: **Undo** removes the whole generated schedule, **Redo**
+restores it. A single subject click still records its own entry. History writes
+are queued and awaited before a planner reload, so the entry survives the
+navigation. Undo/Redo are disabled while a generation, preparation or apply is
+running.
+
+Room TBA's Svelte store does not listen to `storage` events, so writing a
+restored snapshot to `localStorage` alone does not repaint the grid. Undo/Redo
+therefore write the snapshot, persist the history, and reload the planner frame
+once to hydrate it. The same one-time reload is used after a drag/refresh unit
+reconcile.
 
 ## How a planned section reaches the grid
 

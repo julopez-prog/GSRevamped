@@ -13,6 +13,12 @@
   // request returns immediately when a cache exists; this keeps the status
   // text honest without blocking the planner.
   const refreshStatuses = new Map();
+  let classRefreshOverlay = null;
+  let classRefreshOverlayTerm = '';
+  let classRefreshGrid = null;
+  let classRefreshTimer = null;
+  let classRefreshStarted = 0;
+  let classRefreshStopTimer = null;
   const roots = new WeakMap();
   const connectViews = new Set();
   const disabledHostControls = new Map();
@@ -25,8 +31,8 @@
   // Create a Schedule is allowed to use a recent cache. Older data is
   // refreshed silently in the background after the press, never before it.
   const CLASS_REFRESH_AFTER_CREATE_MS = 15 * 60 * 1000;
-  const history = { undo: [], redo: [], last: null, ready: false };
-  let historySaved = false;
+  const history = { undo: [], redo: [], last: null, ready: false, loaded: false, suspended: false, createBefore: null };
+  let historySaveChain = Promise.resolve();
   let lastApplyHeartbeat = 0;
   let applyStaleCleared = false;
   const usable = () => cache && Date.now() - cache.fetchedAt < data.maxAge;
@@ -116,23 +122,6 @@
     return String(slot?.dataset?.term || globalThis.localStorage?.getItem?.('active-term-id') || '');
   }
 
-  // Course|Section|Type pairs of the active plan, used to check that the page
-  // re-rendered after a restore.
-  function planSignature(raw) {
-    try {
-      const parsed = JSON.parse(raw);
-      if (!parsed || !Array.isArray(parsed.plans)) return '';
-      const termKey = activeTermKey();
-      const activeId = termKey && parsed.activePlanIdByTerm?.[termKey];
-      const plan = parsed.plans.find(item => item && item.id === activeId)
-        || parsed.plans.find(item => termKey && String(item?.termId) === termKey)
-        || parsed.plans[0];
-      return [...new Set((plan?.sections || [])
-        .filter(section => section && !section.stale)
-        .map(section => `${normalizeText(section.courseCode)}|${normalizeText(section.section)}|${normalizeText(section.type || 'LEC')}`))]
-        .sort().join(';');
-    } catch { return ''; }
-  }
 
   // Visible planner notifications. The planner's own toasts fade too quickly,
   // so confirmations for add/remove/undo/redo are shown here, fully opaque.
@@ -164,19 +153,28 @@
   }
 
   function saveHistory() {
-    if (historySaved) return;
-    historySaved = true;
-    Promise.resolve().then(() => {
-      historySaved = false;
-      chrome.storage.local.set?.({
-        [HISTORY_KEY]: { undo: history.undo.slice(-HISTORY_LIMIT), redo: history.redo.slice(-HISTORY_LIMIT), last: history.last },
-      });
-    });
+    const snapshot = {
+      undo: history.undo.slice(-HISTORY_LIMIT),
+      redo: history.redo.slice(-HISTORY_LIMIT),
+      last: history.last,
+    };
+    historySaveChain = historySaveChain
+      .then(() => chrome.storage.local.set?.({ [HISTORY_KEY]: snapshot }))
+      .catch(() => { /* history is optional */ });
+    return historySaveChain;
   }
 
   // Called after every render: a changed plan means the user moved a subject.
-  function recordPlannerChange() {
+  function recordPlannerChange({ silent = false } = {}) {
+    if (history.suspended) return;
     const current = readPlan();
+    if (!history.loaded) {
+      // The saved undo/redo stacks are still being read. Do not overwrite them
+      // with an empty stack from the first render after a reload.
+      history.ready = true;
+      history.last = current;
+      return;
+    }
     if (!history.ready) {
       history.ready = true;
       history.last = current;
@@ -193,11 +191,12 @@
     history.last = current;
     saveHistory();
     syncHistoryButtons();
-    plannerToast('Schedule updated');
+    if (!silent) plannerToast('Schedule updated');
   }
 
   function syncHistoryButtons() {
-    const locked = applyLocked();
+    const locked = applyLocked() || history.suspended
+      || [...connectViews].some(view => view.generating || view.preparing || view.refreshing);
     for (const view of connectViews) {
       if (!view.undoButton) continue;
       view.undoButton.disabled = locked || history.undo.length === 0;
@@ -207,51 +206,78 @@
     }
   }
 
-  // Write a snapshot back and let the planner repaint. The planner is the final
-  // authority on its own store, so success is judged by whether the stored plan
-  // still carries the sections we wrote — never by reloading the page.
-  async function restorePlan(raw, { record = false } = {}) {
-    if (raw === null) return false;
-    const previous = readPlan();
-    try { globalThis.localStorage?.setItem?.(PLAN_KEY, raw); } catch { return false; }
-    try {
-      globalThis.dispatchEvent?.(new StorageEvent('storage', { key: PLAN_KEY, oldValue: previous, newValue: raw }));
-    } catch { /* StorageEvent with storageArea is not constructible everywhere. */ }
-    try {
-      globalThis.dispatchEvent?.(new CustomEvent('roomtba:planner-restore', { detail: { raw } }));
-    } catch { /* Optional integration hook. */ }
-    // Undo/redo must not record their own restore. A generated schedule must,
-    // so the previous plan still lands on the undo stack.
-    if (!record) history.last = raw;
-    saveHistory();
-    schedule();
-    // Give the planner a beat to read the restored plan, then verify it kept it.
-    await new Promise(resolve => setTimeout(resolve, 60));
-    const stored = readPlan();
-    if (stored === null) return false;
-    if (stored !== raw && planSignature(stored) !== planSignature(raw)) return false;
-    return true;
+  function canStepHistory(direction) {
+    if (applyLocked() || history.suspended) return false;
+    if ([...connectViews].some(view => view.generating || view.preparing || view.refreshing)) return false;
+    return (direction === 'undo' ? history.undo : history.redo).length > 0;
   }
 
-  function stepHistory(direction) {
-    if (applyLocked()) return false;
+  async function stepHistory(direction) {
+    if (!canStepHistory(direction)) return false;
+    plannerInteractedAt = 0;
     const from = direction === 'undo' ? history.undo : history.redo;
     const to = direction === 'undo' ? history.redo : history.undo;
-    if (!from.length) return false;
     const current = readPlan();
-    const next = from.pop();
+    const next = from[from.length - 1];
+    try { globalThis.localStorage?.setItem?.(PLAN_KEY, next); } catch { return false; }
+    from.pop();
     if (current !== null) {
       to.push(current);
       if (to.length > HISTORY_LIMIT) to.shift();
     }
-    restorePlan(next);
+    history.last = next;
+    await saveHistory();
     syncHistoryButtons();
     plannerToast(direction === 'undo' ? 'Undid the last change' : 'Redid the last change');
+    // Room TBA's Svelte store does not listen to storage events. Reload the
+    // planner frame once so it hydrates the restored plan; the session flag
+    // restores the programme and curriculum year.
+    reloadPlannerForSchedule(direction === 'undo' ? 'undo' : 'redo');
     return true;
   }
 
-  const undoPlanner = () => stepHistory('undo');
-  const redoPlanner = () => stepHistory('redo');
+  const undoPlanner = () => {
+    if (!canStepHistory('undo')) return false;
+    void stepHistory('undo');
+    return true;
+  };
+  const redoPlanner = () => {
+    if (!canStepHistory('redo')) return false;
+    void stepHistory('redo');
+    return true;
+  };
+
+  // Create a Schedule touches many sections and may clear a tab first. Keep
+  // that whole action as one undo entry instead of one per pressed Add.
+  function recordCreateHistory(before, after) {
+    if (before == null || after == null || before === after) return;
+    if (history.undo[history.undo.length - 1] !== before) {
+      history.undo.push(before);
+      if (history.undo.length > HISTORY_LIMIT) history.undo.shift();
+    }
+    history.redo.length = 0;
+    history.last = after;
+  }
+
+  function beginCreateHistory() {
+    if (history.suspended) return;
+    plannerInteractedAt = 0;
+    recordPlannerChange({ silent: true });
+    history.createBefore = readPlan();
+    history.suspended = true;
+    syncHistoryButtons();
+  }
+
+  async function finishCreateHistory() {
+    if (!history.suspended) return;
+    history.suspended = false;
+    const before = history.createBefore;
+    history.createBefore = null;
+    const after = readPlan();
+    if (before != null && after != null && before !== after) recordCreateHistory(before, after);
+    await saveHistory();
+    syncHistoryButtons();
+  }
 
   // ---- 2018 BSCS curriculum picker + randomized schedule -----------------
   const scheduleData = globalThis.GradeSimPlannerSchedule || null;
@@ -675,6 +701,258 @@
     try { globalThis.localStorage?.setItem?.(PLAN_KEY, raw); } catch { return false; }
     return true;
   }
+
+  function classDateLabel(classDates) {
+    return (classDates || []).map(date => {
+      const days = data.meetingDays(date?.date);
+      const start = data.minutes(date?.start_time);
+      const end = data.minutes(date?.end_time);
+      if (!days.length || start == null || end == null || end <= start) return '';
+      const clock = value => {
+        const hour24 = Math.floor(value / 60);
+        const hour = hour24 % 12 || 12;
+        return `${hour}:${String(value % 60).padStart(2, '0')} ${hour24 < 12 ? 'AM' : 'PM'}`;
+      };
+      return `${days.map(day => day === 'TH' ? 'Th' : day).join('')} ${clock(start)}-${clock(end)}`;
+    }).filter(Boolean).join(', ');
+  }
+
+  function cachePlannedSection(row) {
+    return plannerSectionRecord({
+      courseCode: row.course?.course_code || row.course_code,
+      section: row.section,
+      type: row.type || 'LEC',
+      schedule: classDateLabel(row.class_dates),
+      roomCode: row.facility_id || row.roomCode || '',
+      courseTitle: row.course?.title || '',
+    });
+  }
+
+  function activePlanForTerm(term) {
+    try {
+      const parsed = JSON.parse(readPlan() || 'null');
+      if (!parsed || !Array.isArray(parsed.plans)) return null;
+      const key = String(term || activeTermKey() || '');
+      const activeId = parsed.activePlanIdByTerm?.[key];
+      return parsed.plans.find(plan => plan && String(plan.id) === String(activeId))
+        || parsed.plans.find(plan => plan && String(plan.termId) === key)
+        || null;
+    } catch { return null; }
+  }
+
+  function planSectionsForCode(raw, term, code) {
+    try {
+      const parsed = JSON.parse(raw || 'null');
+      const key = String(term || '');
+      const activeId = parsed?.activePlanIdByTerm?.[key];
+      const plan = parsed?.plans?.find(item => item && String(item.id) === String(activeId))
+        || parsed?.plans?.find(item => item && String(item.termId) === key);
+      return (plan?.sections || []).filter(section => normalizeText(section.courseCode) === code);
+    } catch { return []; }
+  }
+
+  // The plan before the drag/removal, so the previously chosen child is kept
+  // when the new lecture is the same or its alternatives are restored.
+  function previousPlanSections(term, code) {
+    const snapshots = [history.last, ...[...history.undo].reverse()];
+    for (const raw of snapshots) {
+      const sections = planSectionsForCode(raw, term, code);
+      if (sections.length) return sections;
+    }
+    return [];
+  }
+
+  let repairingPlanUnits = false;
+  let pendingUnitReconcile = false;
+  let reconcileNeedsFreshCache = false;
+
+  // Compare the plan (Room TBA's version) with AMIS's section links. Add only
+  // the missing lecture/child and drop extra child alternatives; never rebuild
+  // the whole plan. This is what keeps ABE 52 B + B2C together after a drag or
+  // a class refresh.
+  async function ensureActivePlanUnits() {
+    if (repairingPlanUnits || applyLocked()) return false;
+    if ([...connectViews].some(view => view.generating || view.preparing)) return false;
+    const term = activeTermKey().trim();
+    const plan = activePlanForTerm(term);
+    if (!plan || !Array.isArray(plan.sections)) return false;
+    const planned = plan.sections.filter(section => section && !section.stale);
+    if (!planned.length) return false;
+    if (reconcileNeedsFreshCache) {
+      reconcileNeedsFreshCache = false;
+      try {
+        const stored = await chrome.storage.local.get('amisInstructors');
+        if (stored?.amisInstructors) cache = stored.amisInstructors;
+      } catch { /* optional */ }
+    }
+    const codes = new Set(planned.map(section => normalizeText(section?.courseCode)).filter(Boolean));
+    const classes = classesForTerm(term).filter(row =>
+      codes.has(normalizeText(row.course?.course_code || row.course_code)));
+    if (!classes.length) return false;
+    const rowsByCourse = new Map();
+    for (const row of classes) {
+      const code = normalizeText(row.course?.course_code || row.course_code);
+      if (!rowsByCourse.has(code)) rowsByCourse.set(code, []);
+      rowsByCourse.get(code).push(row);
+    }
+    const additions = [];
+    const removeKeys = new Set();
+    const keyOf = section => `${normalizeText(section.courseCode)}|${normalizeText(section.section)}|${normalizeText(section.type || 'LEC')}`;
+    const byCourse = new Map();
+    for (const section of planned) {
+      const code = normalizeText(section?.courseCode);
+      if (!code) continue;
+      if (!byCourse.has(code)) byCourse.set(code, []);
+      byCourse.get(code).push(section);
+    }
+    for (const [code, sections] of byCourse) {
+      const courseRows = rowsByCourse.get(code) || [];
+      if (!courseRows.length) continue;
+      const names = sectionNamesIn(courseRows);
+      const cacheByKey = new Map();
+      const cacheBySection = new Map();
+      for (const row of courseRows) {
+        const section = normalizeText(row.section);
+        const type = normalizeText(row.type || 'LEC');
+        if (!cacheByKey.has(`${section}|${type}`)) cacheByKey.set(`${section}|${type}`, row);
+        if (!cacheBySection.has(section)) cacheBySection.set(section, row);
+      }
+      // AMIS's explicit parent link wins over the section-name pattern.
+      const unitForRow = row => {
+        const explicit = normalizeText(row?.parent?.section);
+        const section = normalizeText(row?.section);
+        if (explicit && explicit !== section && names.has(explicit)) return explicit;
+        return resolveUnitIn(names, section, row?.type);
+      };
+      const lectures = sections.filter(section => (normalizeText(section.type) || 'LEC') === 'LEC');
+      const children = sections.filter(section => (normalizeText(section.type) || 'LEC') !== 'LEC');
+      const lecture = lectures[0] || null;
+      // A child whose AMIS parent is a different lecture still needs that
+      // lecture; do not leave an orphan just because another lecture exists.
+      for (const child of children) {
+        const cacheChild = cacheByKey.get(`${normalizeText(child.section)}|${normalizeText(child.type || 'LEC')}`)
+          || cacheBySection.get(normalizeText(child.section));
+        const parentSection = cacheChild ? unitForRow(cacheChild) : resolveUnitIn(names, child.section, child.type);
+        if (!parentSection || parentSection === normalizeText(child.section)) continue;
+        const parentPresent = sections.some(section =>
+          (normalizeText(section.type) || 'LEC') === 'LEC'
+          && normalizeText(section.section) === parentSection);
+        if (parentPresent) continue;
+        const parentRow = courseRows.find(row => normalizeText(row.section) === parentSection
+          && (normalizeText(row.type) || 'LEC') === 'LEC');
+        if (parentRow) additions.push(cachePlannedSection(parentRow));
+      }
+      if (!lecture && children.length) {
+        // A child survived without its lecture: restore the AMIS parent.
+        const child = children[0];
+        const parentSection = resolveUnitIn(names, child.section, child.type);
+        const parentRow = courseRows.find(row => normalizeText(row.section) === parentSection
+          && (normalizeText(row.type) || 'LEC') === 'LEC');
+        if (parentRow) additions.push(cachePlannedSection(parentRow));
+        continue;
+      }
+      if (!lecture) continue;
+      const amisChildren = courseRows.filter(row => {
+        const type = normalizeText(row.type || 'LEC');
+        if (type === 'LEC') return false;
+        return unitForRow(row) === normalizeText(lecture.section);
+      });
+      if (!amisChildren.length) continue;
+      const matching = children.filter(child => {
+        const cacheChild = cacheByKey.get(`${normalizeText(child.section)}|${normalizeText(child.type || 'LEC')}`)
+          || cacheBySection.get(normalizeText(child.section));
+        return (cacheChild ? unitForRow(cacheChild) : resolveUnitIn(names, child.section, child.type))
+          === normalizeText(lecture.section);
+      });
+      if (!matching.length) {
+        const previous = previousPlanSections(term, code);
+        const previousChild = previous.find(section => (normalizeText(section.type) || 'LEC') !== 'LEC'
+          && resolveUnitIn(names, section.section, section.type) === normalizeText(lecture.section));
+        const chosen = previousChild
+          ? amisChildren.find(row => normalizeText(row.section) === normalizeText(previousChild.section)
+            && (normalizeText(row.type) || 'LEC') === (normalizeText(previousChild.type) || 'LEC'))
+          : null;
+        additions.push(cachePlannedSection(chosen || amisChildren[0]));
+      } else if (matching.length > 1) {
+        for (const extra of matching.slice(1)) removeKeys.add(keyOf(extra));
+      }
+    }
+    if (!additions.length && !removeKeys.size) return false;
+    repairingPlanUnits = true;
+    try {
+      let raw = readPlan();
+      if (additions.length) {
+        raw = writePlannerSections(additions, { merge: true, termId: term }) || raw;
+      }
+      if (removeKeys.size && raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          const key = String(term || '');
+          const activeId = parsed?.activePlanIdByTerm?.[key];
+          const target = parsed.plans?.find(item => item && String(item.id) === String(activeId));
+          if (target && Array.isArray(target.sections)) {
+            target.sections = target.sections.filter(section => !removeKeys.has(keyOf(section)));
+            raw = JSON.stringify(parsed);
+          }
+        } catch { /* keep the additions */ }
+      }
+      if (raw && raw !== readPlan()) {
+        try { globalThis.localStorage?.setItem?.(PLAN_KEY, raw); } catch { return false; }
+        history.last = raw;
+        await saveHistory();
+        debugLog('plan unit reconcile', { additions: additions.length, removed: removeKeys.size, term });
+        // The Svelte planner store does not listen to storage events; reload
+        // once so it hydrates the repaired unit.
+        reloadPlannerForSchedule('plan unit reconcile');
+        return true;
+      }
+      return false;
+    } finally {
+      repairingPlanUnits = false;
+    }
+  }
+  try { globalThis.gradeSimEnsurePlanUnits = ensureActivePlanUnits; } catch { /* optional */ }
+
+  // A Room TBA drag replaces the whole course with the dragged offering rows.
+  // Its parent rule does not recognise CPT names such as B2C, so the lecture or
+  // the CPT can vanish. Wait for the drop to persist, then reconcile against
+  // AMIS. The same function runs after a class refresh.
+  let plannerInteractedAt = 0;
+  let manualRemoveAt = 0;
+  try {
+    let plannerDragging = false;
+    document.addEventListener?.('pointerdown', event => {
+      if (!event.target?.closest?.('.planner-block__label')) return;
+      plannerDragging = true;
+      plannerInteractedAt = Date.now();
+    }, true);
+    document.addEventListener?.('pointerup', () => {
+      if (!plannerDragging) return;
+      plannerDragging = false;
+      setTimeout(() => { void ensureActivePlanUnits(); }, 250);
+      // A slow alternative lookup can persist after the first attempt.
+      setTimeout(() => { void ensureActivePlanUnits(); }, 1200);
+    }, false);
+    document.addEventListener?.('pointercancel', () => { plannerDragging = false; }, true);
+    document.addEventListener?.('click', event => {
+      const control = event.target?.closest?.('button, [role="button"]');
+      if (!control) return;
+      const label = normalizeText(control.textContent || control.getAttribute?.('aria-label') || '');
+      if (label === 'REMOVE' || label.startsWith('REMOVE ')) manualRemoveAt = Date.now();
+    }, true);
+    // A click-to-swap may not fire a pointer drag. Watch the planner's own
+    // store for a change shortly after a block interaction, but never override
+    // a manual Remove.
+    let lastPlanRaw = readPlan();
+    setInterval(() => {
+      const raw = readPlan();
+      if (raw === lastPlanRaw) return;
+      lastPlanRaw = raw;
+      if (!plannerInteractedAt || Date.now() - plannerInteractedAt > 5000) return;
+      if (manualRemoveAt && Date.now() - manualRemoveAt < 3000) return;
+      setTimeout(() => { void ensureActivePlanUnits(); }, 200);
+    }, 500);
+  } catch { /* optional */ }
 
   function reloadPlannerForSchedule(reason) {
     debugLog('reloading planner to show schedule', { reason });
@@ -1185,19 +1463,10 @@
   // Digits and letters only, so "T1L" and "T-1L" compare equal.
   const squashed = value => normalizeText(value).replace(/[^A-Z0-9]/g, '');
 
-  // "A-1L", "AB3L", "AB1R" and their lecture share one enrollment unit. This
-  // is the same rule the planner uses for its offering groups and Remove.
-  const sectionUnit = value => {
-    const section = normalizeText(value);
-    const hyphenated = section.match(/^(.+)-\d+[A-Z]+$/);
-    if (hyphenated?.[1]) return hyphenated[1];
-    const compactLab = section.match(/^(.+)\dL$/);
-    if (compactLab?.[1]) return compactLab[1];
-    if (section.endsWith('R') && section.length > 1) {
-      return section.slice(0, -1).replace(/\d+$/, '') || section.slice(0, -1);
-    }
-    return section;
-  };
+  // "A-1L", "AB3L", "B2C" and their lecture share one enrollment unit. Keep
+  // this in amis-data.js so the planner, Apply validation and conflict repair
+  // cannot drift apart.
+  const sectionUnit = value => data.sectionUnit(value);
   function sectionNamesIn(sections) {
     return new Set((sections || [])
       .map(section => normalizeText(section?.section))
@@ -1548,6 +1817,82 @@
     return null;
   }
 
+  function classRefreshRect() {
+    if (!classRefreshGrid || classRefreshGrid.isConnected === false) classRefreshGrid = gridContainer();
+    const grid = classRefreshGrid;
+    const rect = grid?.getBoundingClientRect?.();
+    if (!rect || !rect.width || !rect.height) return null;
+    const width = globalThis.innerWidth || document.documentElement?.clientWidth || 0;
+    const height = globalThis.innerHeight || document.documentElement?.clientHeight || 0;
+    if (rect.bottom <= 0 || rect.top >= height || rect.right <= 0 || rect.left >= width) return null;
+    const top = Math.max(0, rect.top);
+    const left = Math.max(0, rect.left);
+    return {
+      top,
+      left,
+      width: Math.max(0, Math.min(rect.width, width - left)),
+      height: Math.max(0, Math.min(rect.height, height - top)),
+    };
+  }
+
+  function updateClassRefreshOverlay() {
+    if (!classRefreshOverlay) return;
+    const rect = classRefreshRect();
+    if (!rect) {
+      classRefreshOverlay.style.display = 'none';
+      return;
+    }
+    classRefreshOverlay.style.display = 'flex';
+    classRefreshOverlay.style.top = `${rect.top}px`;
+    classRefreshOverlay.style.left = `${rect.left}px`;
+    classRefreshOverlay.style.width = `${rect.width}px`;
+    classRefreshOverlay.style.height = `${rect.height}px`;
+  }
+
+  // The same red grid as Apply to AMIS, but limited to the timetable and with
+  // a live stopwatch while the explicit class refresh runs.
+  function startClassRefreshOverlay(term = '') {
+    classRefreshStarted = Date.now();
+    classRefreshOverlayTerm = term == null ? '' : String(term).trim();
+    classRefreshGrid = gridContainer();
+    if (classRefreshOverlay) {
+      updateClassRefreshOverlay();
+      return;
+    }
+    const overlay = document.createElement('div');
+    overlay.setAttribute('data-gradesim-class-refresh', 'true');
+    overlay.setAttribute('role', 'status');
+    overlay.setAttribute('aria-live', 'polite');
+    overlay.style.cssText = 'position:fixed;z-index:2147483646;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;pointer-events:all;cursor:wait;background-color:rgba(123,17,19,.28);background-image:linear-gradient(to right,rgba(220,38,38,.5) 1px,transparent 1px),linear-gradient(to bottom,rgba(220,38,38,.5) 1px,transparent 1px);background-size:24px 24px;';
+    const message = document.createElement('div');
+    message.textContent = 'PLEASE WAIT FOR THE CLASSES TO REFRESH';
+    message.style.cssText = 'max-width:min(520px,calc(100vw - 48px));padding:18px 24px;border:2px solid #dc2626;border-radius:10px;background:#7b1113;color:#fff;font:800 16px/1.4 system-ui,sans-serif;text-align:center;box-shadow:0 10px 30px #0007;letter-spacing:.02em;';
+    const timer = document.createElement('div');
+    timer.setAttribute('data-gradesim-class-refresh-timer', 'true');
+    timer.textContent = '⏱ 0.0s';
+    timer.style.cssText = 'padding:6px 12px;border-radius:999px;background:#fff;color:#7b1113;font:700 13px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;box-shadow:0 2px 8px #0003;';
+    overlay.append(message, timer);
+    (document.body || document.documentElement)?.append?.(overlay);
+    classRefreshOverlay = overlay;
+    updateClassRefreshOverlay();
+    classRefreshTimer = setInterval(() => {
+      updateClassRefreshOverlay();
+      timer.textContent = `⏱ ${((Date.now() - classRefreshStarted) / 1000).toFixed(1)}s`;
+    }, 100);
+    classRefreshStopTimer = setTimeout(() => stopClassRefreshOverlay(), 120000);
+  }
+
+  function stopClassRefreshOverlay() {
+    if (classRefreshTimer) clearInterval(classRefreshTimer);
+    if (classRefreshStopTimer) clearTimeout(classRefreshStopTimer);
+    classRefreshTimer = null;
+    classRefreshStopTimer = null;
+    classRefreshOverlay?.remove?.();
+    classRefreshOverlay = null;
+    classRefreshOverlayTerm = '';
+    classRefreshGrid = null;
+  }
+
   function gridShowsCode(code) {
     const wanted = normalizeText(code);
     const grid = gridContainer();
@@ -1762,10 +2107,13 @@
           view.curriculumStatus.textContent = 'Could not create a new plan tab in the planner.';
           return;
         }
+        beginCreateHistory();
         await createYearSchedule(view, yearKey, { planId: created.planId });
       } finally {
+        await finishCreateHistory();
         view.preparing = false;
         syncLockState();
+        syncHistoryButtons();
       }
     });
 
@@ -1777,6 +2125,7 @@
       syncLockState();
       try {
         view.curriculumStatus.textContent = 'Clearing this plan tab…';
+        beginCreateHistory();
         const targetPlanId = plannerActivePlanId(view);
         const cleared = await clearCurrentPlan(view);
         if (!cleared.ok) {
@@ -1789,9 +2138,11 @@
         }
         await createYearSchedule(view, yearKey, { planId: targetPlanId || plannerActivePlanId(view) });
       } finally {
+        await finishCreateHistory();
         view.preparing = false;
         lockPlannerTabs(false);
         syncLockState();
+        syncHistoryButtons();
       }
     });
 
@@ -1830,10 +2181,12 @@
       try { console.info('[GradeSim] create schedule failed', error); } catch { /* logging is optional */ }
       view.curriculumStatus.textContent = error?.message || 'Could not create a schedule. Try again.';
     } finally {
+      await finishCreateHistory();
       view.generating = false;
       lockPlannerTabs(false);
       markGenerating(false);
       syncLockState();
+      syncHistoryButtons();
     }
   }
 
@@ -1856,32 +2209,37 @@
     const started = Date.now();
     let result = null;
     view.curriculumStatus.textContent = 'Refreshing classes from AMIS…';
+    startClassRefreshOverlay(term);
     try {
-      result = await chrome.runtime.sendMessage({ type: 'AMIS_INSTRUCTORS_REFRESH', term, wait: true });
-      debugLog('refresh classes response', {
-        ok: Boolean(result?.ok),
-        reason: result?.ok ? 'updated' : (result?.error || 'unknown'),
-        ms: result?.ms ?? null,
-      });
-    } catch (error) {
-      result = { ok: false, error: error?.message || 'message failed' };
-      debugLog('refresh classes response', { ok: false, reason: error?.message || 'message failed' });
-    }
-    // The background writes the cache before replying; sync it directly when
-    // the storage event has not reached this frame yet.
-    if (result?.ok && !ready()) {
       try {
-        const stored = await chrome.storage.local.get('amisInstructors');
-        if (stored?.amisInstructors) cache = stored.amisInstructors;
-      } catch { /* optional */ }
-    }
-    if (ready()) return { ok: true, reason: 'updated' };
-    if (!result?.ok) return { ok: false, reason: result?.error || 'AMIS classes for this term did not arrive; open AMIS on that term and log in.' };
-    while (Date.now() - started < 3000) {
+        result = await chrome.runtime.sendMessage({ type: 'AMIS_INSTRUCTORS_REFRESH', term, wait: true });
+        debugLog('refresh classes response', {
+          ok: Boolean(result?.ok),
+          reason: result?.ok ? 'updated' : (result?.error || 'unknown'),
+          ms: result?.ms ?? null,
+        });
+      } catch (error) {
+        result = { ok: false, error: error?.message || 'message failed' };
+        debugLog('refresh classes response', { ok: false, reason: error?.message || 'message failed' });
+      }
+      // The background writes the cache before replying; sync it directly when
+      // the storage event has not reached this frame yet.
+      if (result?.ok && !ready()) {
+        try {
+          const stored = await chrome.storage.local.get('amisInstructors');
+          if (stored?.amisInstructors) cache = stored.amisInstructors;
+        } catch { /* optional */ }
+      }
       if (ready()) return { ok: true, reason: 'updated' };
-      await sleep(50);
+      if (!result?.ok) return { ok: false, reason: result?.error || 'AMIS classes for this term did not arrive; open AMIS on that term and log in.' };
+      while (Date.now() - started < 3000) {
+        if (ready()) return { ok: true, reason: 'updated' };
+        await sleep(50);
+      }
+      return { ok: false, reason: result?.error || 'AMIS classes for this term did not arrive; open AMIS on that term and log in.' };
+    } finally {
+      stopClassRefreshOverlay();
     }
-    return { ok: false, reason: result?.error || 'AMIS classes for this term did not arrive; open AMIS on that term and log in.' };
   }
 
   // Post-Create recache: no status text, no waiting, no toast. The background
@@ -2052,6 +2410,7 @@
         planId: planId || null,
         planKeyExists: raw !== null,
       });
+      if (wrote) await finishCreateHistory();
       if (wrote && reloadPlannerForSchedule('press add incomplete')) {
         view.curriculumStatus.textContent = 'Showing your schedule in the planner…';
         return;
@@ -2062,6 +2421,7 @@
       const raw = writePlannerSections(built.sections, writeOptions);
       const wrote = persistPlannerPlan(raw);
       debugLog('plan write', { wrote, bytes: raw?.length || 0, sections: built.sections.length, planId: planId || null, planKeyExists: raw !== null });
+      if (wrote) await finishCreateHistory();
       if (wrote && reloadPlannerForSchedule('no search box')) {
         view.curriculumStatus.textContent = 'Showing your schedule in the planner…';
         return;
@@ -2311,6 +2671,7 @@
             });
             const wrote = persistPlannerPlan(raw);
             debugLog('manual add lecture write', { code: section.courseCode, wrote, sections: unitSections.length });
+            if (wrote) await finishCreateHistory();
             if (wrote && reloadPlannerForSchedule('manual add missing lecture')) {
               view.curriculumStatus.textContent = 'Showing your schedule in the planner…';
               return;
@@ -2380,13 +2741,20 @@
     if (loaded?.then) {
       loaded.then(value => {
         const saved = value?.[HISTORY_KEY];
-        if (!saved) return;
-        history.undo = Array.isArray(saved.undo) ? saved.undo.slice(-HISTORY_LIMIT) : [];
-        history.redo = Array.isArray(saved.redo) ? saved.redo.slice(-HISTORY_LIMIT) : [];
-        history.last = typeof saved.last === 'string' ? saved.last : null;
-        history.ready = Boolean(saved.last);
+        if (saved) {
+          history.undo = Array.isArray(saved.undo) ? saved.undo.slice(-HISTORY_LIMIT) : [];
+          history.redo = Array.isArray(saved.redo) ? saved.redo.slice(-HISTORY_LIMIT) : [];
+          history.last = typeof saved.last === 'string' ? saved.last : null;
+          history.ready = Boolean(saved.last);
+        }
+        history.loaded = true;
+        if (!saved) {
+          history.last = readPlan();
+          history.ready = true;
+          saveHistory();
+        }
         syncHistoryButtons();
-      }).catch(() => { /* History is optional. */ });
+      }).catch(() => { history.loaded = true; });
     }
   } catch { /* History is optional. */ }
 
@@ -2902,14 +3270,19 @@
         const term = slot.dataset.term;
         const hasCache = classesForTerm(term).length > 0;
         const requestedAt = Date.now();
+        let pendingRefresh = false;
         view.refreshing = true;
         button.disabled = true;
+        if (view.createScheduleButton) view.createScheduleButton.disabled = true;
+        syncHistoryButtons();
         status.textContent = hasCache ? 'Refreshing in the background…' : 'Refreshing…';
+        startClassRefreshOverlay(term);
         try {
           // With a cache, return immediately and let storage update the status.
           // Without one, wait for the background fetch so Create a Schedule can
           // use the classes right away.
           const result = await chrome.runtime.sendMessage({ type: 'AMIS_INSTRUCTORS_REFRESH', term, wait: !hasCache });
+          pendingRefresh = Boolean(result?.pending);
           if (!result?.ok) {
             status.textContent = result?.error || 'Open AMIS and log in, then try again.';
           } else if (result.pending) {
@@ -2920,8 +3293,13 @@
           }
         } catch { status.textContent = 'Reload this page after updating GradeSim.'; }
         finally {
+          if (!pendingRefresh) stopClassRefreshOverlay();
           view.refreshing = false;
           button.disabled = applyLocked();
+          if (view.createScheduleButton) {
+            view.createScheduleButton.disabled = applyLocked() || view.generating || view.preparing || !view.programCode;
+          }
+          syncHistoryButtons();
         }
       });
 
@@ -3033,6 +3411,10 @@
       posted = cache.fetchedAt;
       window.postMessage({ type: 'ROOM_TBA_LIVE_CLASSES', term: Number(cache.term), classes: cache.classes }, location.origin);
     }
+    if (pendingUnitReconcile && !plannerBusy) {
+      pendingUnitReconcile = false;
+      void ensureActivePlanUnits();
+    }
     document.documentElement.dataset.gradesimConnected = 'true';
     // Re-attach the curriculum picker if the planner re-rendered the sidebar.
     for (const view of connectViews) {
@@ -3062,6 +3444,7 @@
     lastApplyHeartbeat = Number(value?.amisApplyHeartbeat) || 0;
     schedule();
   }).catch(() => { /* optional */ });
+
   chrome.storage.onChanged.addListener(changes => {
     if (changes.amisInstructors) {
       cache = changes.amisInstructors.newValue;
@@ -3078,6 +3461,16 @@
     }
     if (changes.amisClassRefresh) {
       classRefreshState = changes.amisClassRefresh.newValue || null;
+      if ((classRefreshState?.state === 'done' || classRefreshState?.state === 'error')
+        && (!classRefreshOverlayTerm || classRefreshState.term == null
+          || String(classRefreshState.term).trim() === classRefreshOverlayTerm)) {
+        stopClassRefreshOverlay();
+      }
+      if (classRefreshState?.state === 'done') {
+        pendingUnitReconcile = true;
+        reconcileNeedsFreshCache = true;
+        schedule();
+      }
       for (const [statusEl, requestedAt] of [...refreshStatuses]) {
         if (showRefreshState(statusEl, requestedAt)) refreshStatuses.delete(statusEl);
       }

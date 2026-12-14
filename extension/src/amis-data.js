@@ -194,6 +194,7 @@
 
   globalThis.GradeSimAmis = {
     key, instructors, offering, meetingsFromText, scheduleConflicts, meetingDays, minutes,
+    sectionUnit,
     maxAge: 60 * 60 * 1000,
   };
 })();

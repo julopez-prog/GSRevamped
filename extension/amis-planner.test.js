@@ -249,7 +249,85 @@ async function page(pages, tokenChange = false) {
   assert.strictEqual(store.get('room-tba-planner'), planB, 'Ctrl+Y reapplies the undone planner snapshot');
   press('z', { target: { tagName: 'INPUT' } });
   assert.strictEqual(store.get('room-tba-planner'), planB, 'Ctrl+Z is ignored while typing in a field');
-  assert.strictEqual(reloads, 0, 'a repainted planner is not reloaded after undo/redo');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.strictEqual(reloads, 2, 'undo and redo reload the planner frame to hydrate the restored plan');
+
+  // A dropped block can lose either half of a CPT offering. The reconcile
+  // compares the plan with the AMIS cache and repairs only that unit.
+  async function planUnitsContext(sections) {
+    const plan = JSON.stringify({
+      v: 1,
+      plans: [{ id: 'p1', termId: '1262', sections }],
+      activePlanIdByTerm: { 1262: 'p1' },
+    });
+    const store = new Map([['room-tba-planner', plan], ['active-term-id', '1262']]);
+    const abe = { course_code: 'ABE 52', title: 'Agricultural Structures I' };
+    const cache = {
+      term: '1262', fetchedAt: Date.now(), names: {},
+      classes: [
+        { term_id: 1262, course: abe, section: 'B', type: 'LEC', facility_id: 'WPD Hall LR108',
+          class_dates: [{ date: 'WF', start_time: '9:00 AM', end_time: '10:00 AM' }] },
+        { term_id: 1262, course: abe, section: 'B1C', type: 'CPT', parent: { section: 'B', type: 'LEC', term_id: 1262 },
+          class_dates: [{ date: 'T', start_time: '1:00 PM', end_time: '4:00 PM' }] },
+        { term_id: 1262, course: abe, section: 'B2C', type: 'CPT', parent: { section: 'B', type: 'LEC', term_id: 1262 },
+          class_dates: [{ date: 'TH', start_time: '1:00 PM', end_time: '4:00 PM' }] },
+      ],
+    };
+    const context = vm.createContext({
+      document: {
+        createElement: element,
+        documentElement: { dataset: {} },
+        querySelector: selector => (selector === '[data-amis-connect]' ? { dataset: { term: '1262' } } : null),
+        querySelectorAll: () => [],
+        addEventListener() {},
+      },
+      localStorage: { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value) },
+      dispatchEvent: () => true,
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      StorageEvent: class { constructor(type, init) { this.type = type; this.key = init?.key; } },
+      requestAnimationFrame() {},
+      setTimeout: callback => { callback(); return 0; },
+      setInterval() {},
+      MutationObserver: class { observe() {} },
+      chrome: {
+        storage: {
+          local: { get: async () => ({ amisInstructors: cache }), set: async () => {} },
+          onChanged: { addListener() {} },
+        },
+        runtime: {},
+      },
+    });
+    vm.runInContext(source('amis-data'), context);
+    vm.runInContext(source('room-tba'), context);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return { context, plan: () => JSON.parse(store.get('room-tba-planner')) };
+  }
+
+  let unitRun = await planUnitsContext([
+    { courseCode: 'ABE 52', section: 'B2C', type: 'CPT', schedule: ['Th 1:00PM-4:00PM'] },
+  ]);
+  assert.strictEqual(await unitRun.context.gradeSimEnsurePlanUnits(), true);
+  let unitSections = unitRun.plan().plans[0].sections.map(section => `${section.section}:${section.type}`);
+  assert(unitSections.includes('B:LEC') && unitSections.includes('B2C:CPT'),
+    'a CPT without its lecture gets the AMIS lecture added');
+
+  unitRun = await planUnitsContext([
+    { courseCode: 'ABE 52', section: 'B', type: 'LEC', schedule: ['WF 9:00AM-10:00AM'] },
+  ]);
+  assert.strictEqual(await unitRun.context.gradeSimEnsurePlanUnits(), true);
+  unitSections = unitRun.plan().plans[0].sections.map(section => `${section.section}:${section.type}`);
+  assert(unitSections.includes('B:LEC') && unitSections.some(section => /:(CPT|LAB|RCT)$/.test(section)),
+    'a lecture without its CPT gets an AMIS child added');
+
+  unitRun = await planUnitsContext([
+    { courseCode: 'ABE 52', section: 'B', type: 'LEC', schedule: ['WF 9:00AM-10:00AM'] },
+    { courseCode: 'ABE 52', section: 'B2C', type: 'CPT', schedule: ['Th 1:00PM-4:00PM'] },
+    { courseCode: 'ABE 52', section: 'B1C', type: 'CPT', schedule: ['T 1:00PM-4:00PM'] },
+  ]);
+  assert.strictEqual(await unitRun.context.gradeSimEnsurePlanUnits(), true);
+  unitSections = unitRun.plan().plans[0].sections.map(section => `${section.section}:${section.type}`);
+  assert(!unitSections.includes('B1C:CPT'), 'extra child alternatives are removed, keeping one');
+  assert(unitSections.includes('B:LEC') && unitSections.includes('B2C:CPT'));
 
   const roomSource = source('room-tba');
   assert(/function visible\(/.test(roomSource), 'the planner script defines its own visibility helper');
@@ -261,6 +339,11 @@ async function page(pages, tokenChange = false) {
   assert(/from\.pop\(\)/.test(roomSource) && /to\.push\(current\)/.test(roomSource), 'undo and redo swap snapshots between the two stacks');
   assert(/function isTypingTarget\(/.test(roomSource), 'shortcuts are ignored while typing in a field');
   assert(/function recordPlannerChange\(/.test(roomSource), 'planner changes are recorded as history');
+  assert(/function beginCreateHistory\(/.test(roomSource) && /function finishCreateHistory\(/.test(roomSource)
+    && /history\.suspended/.test(roomSource) && /recordCreateHistory/.test(roomSource),
+    'Create a Schedule records one grouped undo entry instead of one per Add');
+  assert(/reloadPlannerForSchedule\(direction === 'undo' \? 'undo' : 'redo'\)/.test(roomSource),
+    'undo and redo reload the planner frame so the restored plan reaches the grid');
   assert(roomSource.includes("'Create a Schedule'"), 'each curriculum group offers Create a Schedule');
   assert(roomSource.includes("'Display All Subjects'"), 'the picker offers Display All Subjects');
   assert(/function createYearSchedule\(/.test(roomSource), 'Create a Schedule builds and applies a schedule');
@@ -307,7 +390,8 @@ async function page(pages, tokenChange = false) {
   assert(/overlaps\.length && !allowOverlaps/.test(source('planner-schedule')),
     'the tree search keeps overlapping leaves when overlaps are allowed');
   assert(/function writePlannerSections\(/.test(roomSource), 'a generated schedule is written to the active plan');
-  assert(!/await restorePlan\(raw/.test(roomSource), 'no schedule is claimed from a storage write the planner never reads');
+  assert(/history\.last = raw;[\s\S]{0,300}reloadPlannerForSchedule\('plan unit reconcile'\)/.test(roomSource),
+    'the unit reconcile hydrates only a plan that actually changed');
   assert(/function renderCurriculumCodes\(/.test(roomSource), 'the curriculum chips render course codes only');
   assert(/function mountCurriculum\(/.test(roomSource) && /function sidebarAnchor\(/.test(roomSource),
     'the curriculum picker is moved into the left sidebar course list');
@@ -376,6 +460,12 @@ async function page(pages, tokenChange = false) {
   assert(/CLASS_REFRESH_AFTER_CREATE_MS/.test(roomSource) && /silentRefreshClasses/.test(roomSource)
     && /silent class refresh scheduled/.test(roomSource),
     'a stale cache refreshes silently after Create a Schedule');
+  assert(/PLEASE WAIT FOR THE CLASSES TO REFRESH/.test(roomSource)
+    && /data-gradesim-class-refresh/.test(roomSource) && /classRefreshStarted/.test(roomSource),
+    'class refresh shows the red grid and a stopwatch over the timetable');
+  assert(/async function ensureActivePlanUnits\(/.test(roomSource) && /plan unit reconcile/.test(roomSource)
+    && /planner-block__label/.test(roomSource),
+    'a dropped planner block reconciles the lecture/CPT unit against AMIS');
   assert(/function exactPlanContains\(/.test(roomSource) && /missingLectures/.test(roomSource)
     && /manual add lecture write/.test(roomSource),
     'a CPT added without its lecture falls back to a full offering write');
