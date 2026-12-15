@@ -60,6 +60,10 @@
   const ELECTIVE_TOKEN = 'ELECTIVE';
   const FE_TOKEN = /^FE(?:\s*\d+)?$/;
   const MAJ_TOKEN = /^MAJ(?:\s*\d+)?$/;
+  // Placeholder tokens are never real AMIS course codes, even if a test fixture
+  // or a malformed catalog row exposes them as live classes.
+  const isPlaceholderCode = code => code === GE_TOKEN || code === ELECTIVE_TOKEN
+    || FE_TOKEN.test(code) || MAJ_TOKEN.test(code);
 
   // Every literal course code that belongs to the BSCS curriculum. Used to keep
   // free electives from duplicating a curriculum subject.
@@ -270,8 +274,23 @@
         children.get(parent).push(section);
       }
     }
+    const isNumericLectureAlias = section => {
+      const match = section.match(/^(.+?)(\d+)$/);
+      if (!match) return false;
+      const base = match[1];
+      if (!known.has(base)) return false;
+      const own = bySection.get(section) || [];
+      const baseRows = bySection.get(base) || [];
+      if (!own.length || own.some(row => normalize(row.type || 'LEC') !== 'LEC')) return false;
+      return baseRows.some(row => normalize(row.type || 'LEC') === 'LEC');
+    };
     const choices = [];
     for (const section of known) {
+      // AMIS can echo a lecture as "W" and "W1" (or "X" and "X1"). Room TBA
+      // only lists the base section, so a standalone numeric alias would be
+      // reported as not offered. Drop the alias whenever the base lecture
+      // exists; a numeric section with no base (only "W1" live) still works.
+      if (isNumericLectureAlias(section)) continue;
       const parent = childOf.get(section);
       const isChild = parent && parent !== section;
       const ownRows = bySection.get(section) || [];
@@ -362,14 +381,17 @@
     };
   }
 
-  // FE order: programme-prefix course, language without prerequisites, other
-  // course without prerequisites, prerequisite already satisfied, unknown data.
-  function feWeightsFor(codes, catalog, primary) {
+  // FE order: degree-prefix course, related cluster course, language without
+  // prerequisites, other no-prerequisite course, prerequisite already satisfied,
+  // unknown data. The cluster (primary + related) owns 70% of the total; the
+  // remaining 30% keeps language/no-prerequisite/other electives reachable.
+  function feWeightsFor(codes, catalog, primary, clusterPrefixes = new Set()) {
     const categories = {
-      primary: [], language: [], noPrereq: [], prereq: [], unknown: [],
+      primary: [], cluster: [], language: [], noPrereq: [], prereq: [], unknown: [],
     };
     for (const code of codes) {
       if (hasCoursePrefix(code, primary)) { categories.primary.push(code); continue; }
+      if (clusterPrefixes.has(code.split(' ')[0])) { categories.cluster.push(code); continue; }
       const entry = catalog?.[code];
       const prereqs = Array.isArray(entry?.pre) ? entry.pre : null;
       if (prereqs && prereqs.length === 0 && LANGUAGE_PREFIX.test(code)) categories.language.push(code);
@@ -378,11 +400,12 @@
       else categories.unknown.push(code);
     }
     return categoryWeightMap([
-      { key: 'primary', codes: categories.primary, share: 0.5 },
-      { key: 'language', codes: categories.language, share: 0.2 },
-      { key: 'noPrereq', codes: categories.noPrereq, share: 0.15 },
-      { key: 'prereq', codes: categories.prereq, share: 0.1 },
-      { key: 'unknown', codes: categories.unknown, share: 0.05 },
+      { key: 'primary', codes: categories.primary, share: 0.43 },
+      { key: 'cluster', codes: categories.cluster, share: 0.27 },
+      { key: 'language', codes: categories.language, share: 0.11 },
+      { key: 'noPrereq', codes: categories.noPrereq, share: 0.09 },
+      { key: 'prereq', codes: categories.prereq, share: 0.07 },
+      { key: 'unknown', codes: categories.unknown, share: 0.03 },
     ]);
   }
 
@@ -449,7 +472,7 @@
     const pool = new Map();
     for (const row of classes) {
       const code = normalize(row.course?.course_code || row.course_code);
-      if (!code || excluded.has(code) || isBlockedElective(code, row, catalog)) continue;
+      if (!code || isPlaceholderCode(code) || excluded.has(code) || isBlockedElective(code, row, catalog)) continue;
       if (!prereqMet(code, catalog, passed)) continue;
       if (!pool.has(code)) pool.set(code, []);
       pool.get(code).push(row);
@@ -504,18 +527,71 @@
       || null;
   }
 
-  function addMajorCode(target, value) {
+  function addMajorCode(target, value, source = 'prefixes') {
     const code = baseCode(value);
     if (!code) return;
-    if (/\d/.test(code)) target.exact.add(code);
-    else target.prefixes.add(code);
+    const prefix = code.split(' ')[0];
+    if (/\d/.test(code)) {
+      target.exact.add(code);
+      if (prefix && source === 'allow') target.allowPrefixes.add(prefix);
+      if (prefix && source === 'spec') target.specPrefixes.add(prefix);
+    } else {
+      target.prefixes.add(code);
+      if (source === 'allow') target.allowPrefixes.add(code);
+      if (source === 'spec') target.specPrefixes.add(code);
+    }
   }
 
+  // The degree's own course-code prefix. Frequency alone is not enough: a
+  // support-heavy programme such as BS Agribusiness has more MGT courses than
+  // ABME courses, but its major electives still belong to ABME. Keep an explicit
+  // map for every degree whose curriculum prefix is not obvious from the code.
+  const PROGRAM_PRIMARY_PREFIX = {
+    BSCS: 'CMSC',
+    BSMATH: 'MATH',
+    BSAPMATH: 'AMAT',
+    BSSTAT: 'STAT',
+    BSMST: 'MST',
+    BSBIO: 'BIO',
+    BSCHEM: 'CHEM',
+    BSAPPHY: 'APHY',
+    BACOMM: 'COMA',
+    BASOCIO: 'SOC',
+    BAPHILO: 'PHLO',
+    AASS: 'PED',
+    BSAGRI: 'AGRI',
+    BSABIO: 'ABT',
+    BSFST: 'FST',
+    BSACHEM: 'CHEM',
+    BSABE: 'ABE',
+    BSCHE: 'CHE',
+    BSCE: 'CE',
+    BSEE: 'EE',
+    BSIE: 'IE',
+    BSME: 'ME',
+    BSMATE: 'MATE',
+    BSECON: 'ECON',
+    BSAAE: 'AAE',
+    BSABME: 'ABME',
+    AAENTREP: 'MGT',
+    BSACCT: 'BA',
+    BSFOR: 'FOR',
+    AAFOR: 'FOR',
+    BSHE: 'HUME',
+    BSNUTRI: 'HNF',
+    BSDC: 'DEVC',
+    ASDC: 'DEVC',
+    DVM: 'VMED',
+  };
+
   function majorDatabase(program) {
-    const target = { exact: new Set(), prefixes: new Set(), primary: null };
+    const target = {
+      exact: new Set(), prefixes: new Set(), primary: null,
+      strong: new Set(), allowPrefixes: new Set(), specPrefixes: new Set(),
+    };
     const counts = new Map();
     for (const row of program?.majorCourses || []) {
-      for (const value of row.allow || []) addMajorCode(target, value);
+      for (const value of row.allow || []) addMajorCode(target, value, 'allow');
       const code = baseCode(row.code);
       if (code && /\d/.test(code) && !/^(GE|HK|NSTP|FE|MAJ)\b/.test(code)) {
         const prefix = code.split(' ')[0];
@@ -525,70 +601,191 @@
         }
       }
     }
-    target.primary = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+    // Prefer the mapped degree prefix when the curriculum actually carries it;
+    // otherwise fall back to the most frequent prefix in the major courses.
+    const mapped = PROGRAM_PRIMARY_PREFIX[normalize(program?.code)];
+    const heuristic = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+    target.primary = mapped && counts.has(mapped) ? mapped : heuristic;
+    target.strong = new Set([...counts.entries()]
+      .filter(([, count]) => count >= 2)
+      .map(([prefix]) => prefix));
     for (const spec of Object.values(program?.specializations || {})) {
-      for (const pool of spec.pools || []) for (const code of pool.courses || []) addMajorCode(target, code);
-      for (const course of spec.courses || []) addMajorCode(target, course.code);
-      for (const course of spec.majorCourses || []) addMajorCode(target, course.code);
+      for (const pool of spec.pools || []) for (const code of pool.courses || []) addMajorCode(target, code, 'spec');
+      for (const course of spec.courses || []) addMajorCode(target, course.code, 'spec');
+      for (const course of spec.majorCourses || []) addMajorCode(target, course.code, 'spec');
     }
     return target;
+  }
+
+  // Discipline clusters for Free Electives. Prefixes come from the degree's
+  // major/support courses, mapped academic families, and prerequisite
+  // correlation between live subject prefixes. Every prefix is still filtered
+  // through the GE, curriculum, title, level and prerequisite checks later.
+  const CLUSTER_GROUPS = {
+    agri: ['AGRI', 'ABT', 'ABME', 'AAE', 'ABE', 'AGR', 'ANSC', 'HORT', 'CRSC', 'ENT',
+      'PPTH', 'SOIL', 'FST', 'ACHM', 'ASYS', 'AFBE', 'ABSE', 'LWRE', 'AMPE', 'SUTC',
+      'BIO', 'BOT', 'CHEM', 'ECON', 'MGT', 'STAT'],
+    engineering: ['ABE', 'CE', 'EE', 'IE', 'ME', 'MATE', 'CHE', 'ENSC', 'AMPE', 'AFBE',
+      'ABSE', 'LWRE', 'FPPS', 'SUTC'],
+    chem: ['CHE', 'CHEM', 'ACHM', 'MCB', 'FST', 'MATE', 'BIO', 'BOT', 'ZOO', 'PHYS'],
+    compute: ['CMSC', 'STAT', 'MATH', 'AMAT'],
+    social: ['SOC', 'ANTH', 'PSY', 'HIST', 'POSC', 'ECON', 'SOSC', 'PHLO', 'AERS', 'DEV'],
+    media: ['COMA', 'SPCM', 'THEA', 'ENG', 'HUM', 'FIL', 'DEVC', 'ARTS', 'COMM', 'WIKA'],
+    business: ['BA', 'MGT', 'ECON', 'ACCT', 'ENTR', 'COST', 'AAE', 'ABME', 'STAT', 'MATH'],
+    bio: ['BIO', 'BOT', 'ZOO', 'MCB', 'CHEM', 'PHYS', 'APHY', 'ABT', 'AGRI', 'FST',
+      'HNF', 'ACHM'],
+    physical: ['PHYS', 'APHY', 'CHEM', 'MATH', 'STAT', 'CMSC', 'MATE', 'ENSC', 'AMAT'],
+    forestry: ['FOR', 'FBS', 'FRM', 'SFFG', 'SFI', 'FPPS', 'NRC', 'WLDL', 'AGRI', 'BIO',
+      'CHEM', 'ECON', 'STAT'],
+    humanEcology: ['HUME', 'CERP', 'SDS', 'HFDS', 'HNF', 'CHEM', 'BIO', 'MCB', 'SOC',
+      'MGT', 'ABT', 'STAT'],
+    food: ['FST', 'CHEM', 'MCB', 'AGRI', 'ABME', 'HNF', 'BIO', 'PHYS', 'MGT'],
+    vet: ['VMED', 'ZOTC', 'VETC', 'VPHY', 'VETA', 'VMCB', 'VSUR', 'VPTH', 'VPH',
+      'VPAR', 'VPHM', 'VELD', 'ANSC', 'CHEM', 'BIO', 'MCB', 'AGR'],
+    sports: ['PED', 'SS', 'HUME', 'HFDS'],
+    education: ['MST', 'EDUC', 'CHEM', 'PHYS', 'BIO', 'MATH', 'STAT', 'DEVC', 'SPCM',
+      'COMA', 'COMM'],
+  };
+
+  const SECONDARY_CLUSTER_GROUPS = {
+    AGRI: ['agri'], ABT: ['agri'], AAE: ['business'], ABME: ['business'], ABE: ['engineering'],
+    AGR: ['agri'], ANSC: ['agri'], HORT: ['agri'], CRSC: ['agri'], ENT: ['agri'],
+    PPTH: ['agri'], SOIL: ['agri'], ASYS: ['agri'], AFBE: ['agri'], ABSE: ['engineering'],
+    LWRE: ['agri'], AMPE: ['engineering'], SUTC: ['chem'], ACHM: ['chem'],
+    CHE: ['chem', 'engineering'], CHEM: ['chem'], MCB: ['chem'], MATE: ['engineering', 'chem'],
+    CE: ['engineering'], EE: ['engineering'], IE: ['engineering'], ME: ['engineering'],
+    ENSC: ['engineering'], FPPS: ['forestry'],
+    CMSC: ['compute'], STAT: ['compute'], MATH: ['compute'], AMAT: ['compute'],
+    SOC: ['social'], ANTH: ['social'], PSY: ['social'], HIST: ['social'], POSC: ['social'],
+    PHLO: ['social'], AERS: ['social'], SOSC: ['social'], DEV: ['social'],
+    COMA: ['media'], SPCM: ['media'], THEA: ['media'], ENG: ['media'], HUM: ['media'],
+    FIL: ['media'], DEVC: ['media'], COMM: ['media'],
+    BA: ['business'], MGT: ['business'], ACCT: ['business'], ENTR: ['business'],
+    COST: ['business'],
+    BIO: ['bio'], BOT: ['bio'], ZOO: ['bio'], PHYS: ['physical'], APHY: ['physical'],
+    FST: ['food'], HNF: ['humanEcology'], HUME: ['humanEcology'], HFDS: ['humanEcology'],
+    CERP: ['humanEcology'], SDS: ['humanEcology'],
+    FOR: ['forestry'], FBS: ['forestry'], FRM: ['forestry'], SFFG: ['forestry'],
+    SFI: ['forestry'], NRC: ['forestry'], WLDL: ['forestry'],
+    VMED: ['vet'], ZOTC: ['vet'], VETC: ['vet'], VPHY: ['vet'], VETA: ['vet'],
+    VMCB: ['vet'], VSUR: ['vet'], VPTH: ['vet'], VPH: ['vet'], VPAR: ['vet'],
+    VPHM: ['vet'], VELD: ['vet'],
+    PED: ['sports'], SS: ['sports'], MST: ['education'], EDUC: ['education'],
+  };
+
+  const PRIMARY_CLUSTER_OVERRIDES = {
+    CHE: ['chem', 'engineering'],
+    ECON: ['social', 'business'],
+    AAE: ['agri', 'business'],
+    ABME: ['agri', 'business'],
+    ABE: ['agri', 'engineering'],
+    MATE: ['engineering', 'chem'],
+    DEVC: ['media', 'social'],
+    HNF: ['humanEcology', 'food'],
+    MST: ['education', 'compute', 'bio', 'physical'],
+  };
+
+  // Support prefixes expand directly only; they should not pull their whole
+  // discipline family into an unrelated degree.
+  const GENERIC_CLUSTER_SEEDS = new Set([
+    'MATH', 'STAT', 'PHYS', 'CHEM', 'BIO', 'ENG', 'ECON', 'MGT', 'ARTS', 'ETHICS',
+    'KAS', 'STS', 'PI', 'COMM', 'WIKA',
+  ]);
+
+  function primaryClusterGroups(prefix) {
+    if (PRIMARY_CLUSTER_OVERRIDES[prefix]) return PRIMARY_CLUSTER_OVERRIDES[prefix];
+    return SECONDARY_CLUSTER_GROUPS[prefix] || [];
+  }
+
+  function programCluster(database) {
+    const cluster = new Set();
+    const add = prefix => { if (prefix) cluster.add(prefix); };
+    add(database.primary);
+    for (const prefix of database.strong) add(prefix);
+    for (const prefix of database.allowPrefixes) add(prefix);
+    for (const prefix of database.specPrefixes) add(prefix);
+    for (const code of database.exact) add(code.split(' ')[0]);
+
+    const groups = new Set();
+    for (const key of primaryClusterGroups(database.primary)) groups.add(key);
+    const seeds = [...database.strong, ...database.allowPrefixes];
+    for (const prefix of seeds) {
+      if (prefix === database.primary || GENERIC_CLUSTER_SEEDS.has(prefix)) continue;
+      for (const key of SECONDARY_CLUSTER_GROUPS[prefix] || []) groups.add(key);
+    }
+    for (const key of groups) {
+      for (const prefix of CLUSTER_GROUPS[key] || []) add(prefix);
+    }
+    return cluster;
   }
 
   function freeElectiveCandidates({ classes, catalog, passed, required }) {
     const pool = new Set();
     for (const row of classes || []) {
       const code = normalize(row.course?.course_code || row.course_code);
-      if (!code || required.has(code) || isBlockedElective(code, row, catalog)) continue;
+      if (!code || required.has(code) || isPlaceholderCode(code) || isBlockedElective(code, row, catalog)) continue;
       if (!prereqMet(code, catalog, passed)) continue;
       pool.add(code);
     }
     return [...pool];
   }
 
-  function majorCandidatesFor(slot, { classes, catalog, passed, required, database, livePrefixes }) {
+  function majorCandidatesFor(slot, { classes, catalog, passed, required, database, livePrefixes, clusterPrefixes = new Set() }) {
     const primary = database.primary;
-    // A language or statistics elective has its own allow list; do not dilute
-    // it with the degree's primary prefix.
     const restrictions = [...(slot.allow || []), ...(slot.options || [])];
     const languageOnly = restrictions.length > 0
       && restrictions.every(value => LANGUAGE_PREFIX.test(normalize(value)));
     const categorySpecific = languageOnly || /\bSTAT(?:ISTICS)?\b/i.test(String(slot.title || ''));
     const titlePrefixes = titleCategoryPrefixes(slot.title, livePrefixes);
 
-    const exact = new Set();
-    const prefixes = new Set();
-    // Keep the programme's whole major database in play. The degree prefix is
-    // separated into its own high-probability category, while the title/allow
-    // prefixes and the remaining programme prefixes share the related pool.
-    if (!categorySpecific) {
-      for (const code of database.exact) exact.add(code);
-      for (const prefix of database.prefixes) prefixes.add(prefix);
-      // The degree's own prefix is always the highest-priority major category.
-      if (primary) prefixes.add(primary);
-    }
-    for (const value of slot.allow || []) addMajorCode({ exact, prefixes }, value);
-    for (const value of slot.options || []) addMajorCode({ exact, prefixes }, value);
-    for (const prefix of titlePrefixes) prefixes.add(prefix);
+    const collect = (accept) => {
+      const pool = [];
+      const seen = new Set();
+      for (const row of classes || []) {
+        const code = normalize(row.course?.course_code || row.course_code);
+        if (!code || seen.has(code)) continue;
+        if (required.has(code) || isPlaceholderCode(code) || isBlockedElective(code, row, catalog)) continue;
+        if (!accept(code)) continue;
+        if (!prereqMet(code, catalog, passed)) continue;
+        seen.add(code);
+        pool.push(code);
+      }
+      return pool;
+    };
 
-    const primaryCodes = [];
-    const relatedCodes = [];
-    const seen = new Set();
-    for (const row of classes || []) {
-      const code = normalize(row.course?.course_code || row.course_code);
-      if (!code || seen.has(code)) continue;
-      if (required.has(code) || isBlockedElective(code, row, catalog)) continue;
-      if (!(exact.has(code) || [...prefixes].some(prefix => hasCoursePrefix(code, prefix)))) continue;
-      if (!prereqMet(code, catalog, passed)) continue;
-      seen.add(code);
-      if (hasCoursePrefix(code, primary)) primaryCodes.push(code);
-      else relatedCodes.push(code);
+    // A language or statistics slot is its own category and keeps its allow
+    // list instead of being replaced by the degree prefix.
+    if (categorySpecific) {
+      const exact = new Set();
+      const prefixes = new Set();
+      for (const value of slot.allow || []) addMajorCode({ exact, prefixes }, value);
+      for (const value of slot.options || []) addMajorCode({ exact, prefixes }, value);
+      for (const prefix of titlePrefixes) prefixes.add(prefix);
+      const allowed = code => exact.has(code)
+        || [...prefixes].some(prefix => hasCoursePrefix(code, prefix));
+      const codes = collect(allowed);
+      const result = categoryWeightMap([{ key: 'specific', codes, share: 1 }]);
+      return { ...result, categorySpecific: true };
     }
-    // Same-prefix majors get the highest probability, but the related category
-    // pool still receives a meaningful share so it is not the only option.
-    return categoryWeightMap([
-      { key: 'primary', codes: primaryCodes, share: 0.65 },
-      { key: 'related', codes: relatedCodes, share: 0.35 },
-    ]);
+
+    // General MAJ slots: the degree's own prefix is the only category whenever
+    // it has a live candidate. Rotation happens inside that pool across Create
+    // presses; the programme cluster is used only when the prefix is absent.
+    const primaryCodes = primary ? collect(code => hasCoursePrefix(code, primary)) : [];
+    const clusterCodes = collect(code => clusterPrefixes.has(code.split(' ')[0])
+      && !(primary && hasCoursePrefix(code, primary)));
+
+    if (primaryCodes.length) {
+      return {
+        ...categoryWeightMap([{ key: 'primary', codes: primaryCodes, share: 1 }]),
+        categorySpecific: false,
+      };
+    }
+
+    return {
+      ...categoryWeightMap([{ key: 'cluster', codes: clusterCodes, share: 1 }]),
+      categorySpecific: false,
+    };
   }
 
   function expandSlots(entry) {
@@ -1152,7 +1349,14 @@
       const overlaps = conflicts(sections);
       // Overlaps are a fallback, not a rejection, when the caller allows them.
       if (overlaps.length && !allowOverlaps) return;
-      const candidate = assigned.slice();
+      // `assigned` follows rootOrder, not subject order. Every downstream
+      // consumer (finalist weighting, rotation, repair) indexes by subject, so
+      // restore that order before storing the candidate.
+      const candidate = new Array(subjects.length);
+      assigned.forEach((place, index) => {
+        const subject = Number(rootOrder[index]);
+        if (Number.isInteger(subject)) candidate[subject] = place;
+      });
       const key = candidateKey(candidate);
       if (seen.has(key)) return;
       seen.add(key);
@@ -1257,6 +1461,7 @@
       restartsRun += 1;
       const remaining = new Set(subjects);
       const chosen = [];
+      const pickedBySubject = new Map();
       const usedCodes = new Set();
       let dead = false;
 
@@ -1288,17 +1493,19 @@
           if (score > bestScore) { bestScore = score; best = option; }
         }
         chosen.push(best);
+        pickedBySubject.set(subject, best);
         usedCodes.add(best.code);
         remaining.delete(subject);
       }
 
       if (dead || chosen.length !== subjects.length) continue;
+      const candidate = subjects.map(key => pickedBySubject.get(key));
       const sections = chosen.flatMap(place => place.entries);
       const key = signatureOf(sections);
       if (seen.has(key)) continue;
       seen.add(key);
       solutions.push({
-        candidate: chosen.slice(),
+        candidate,
         sections,
         metrics: scheduleMetrics(sections),
         overlapCount: conflicts(sections).length,
@@ -1397,9 +1604,96 @@
     return current;
   }
 
+  // ---- Cross-generation MAJ/FE rotation ------------------------------------
+  // Every Create press used to be an independent draw, so one convenient
+  // section (STAT 166 for BS Statistics) could win over and over. The page
+  // passes a small per-programme history; flexible slots prefer codes that have
+  // not been used yet and fall back to a recent code only when the fresh pool
+  // cannot be placed.
+  const ROTATION_HISTORY_LIMIT = 24;
+  const ROTATION_FRESH_WEIGHT = 100;
+
+  function rotationRecentFor(rotation, key) {
+    const list = rotation?.recent && typeof rotation.recent === 'object' && !Array.isArray(rotation.recent)
+      ? rotation.recent[key]
+      : null;
+    if (!Array.isArray(list)) return [];
+    const seen = new Set();
+    const recent = [];
+    for (const value of list) {
+      const code = normalize(value);
+      if (!code || seen.has(code)) continue;
+      seen.add(code);
+      recent.push(code);
+    }
+    return recent.slice(-ROTATION_HISTORY_LIMIT);
+  }
+
+  function rotationKeyFor(entry, slot, database, categorySpecific = false) {
+    const program = normalize(entry?.programCode) || 'DEFAULT';
+    if (slot?.kind === 'freeElective') return `FE/${program}`;
+    if (slot?.kind !== 'majorElective') return '';
+    if (categorySpecific) {
+      const scope = [...(slot.allow || []), ...(slot.options || [])]
+        .map(normalize).sort().join('|');
+      return `MAJ/${program}/${scope || slot.token || 'specific'}`;
+    }
+    return `MAJ/${program}/${normalize(database?.primary) || 'CLUSTER'}`;
+  }
+
+  // Fresh codes come first. `strict` drops the recent fallback entirely while
+  // fresh codes exist; the builder retries without it when that pool cannot be
+  // placed. When a whole pool has been used, the least-recently-used code gets
+  // the strongest finalist weight so the next cycle still rotates instead of
+  // resetting to an arbitrary pick.
+  function rotationCandidateCodes(codes, recent, strict = false) {
+    const list = Array.isArray(codes) ? codes : [];
+    if (!list.length) return { codes: [], weights: new Map() };
+    const age = new Map((recent || []).map((code, index) => [code, index]));
+    const fresh = list.filter(code => !age.has(code));
+    const used = list
+      .filter(code => age.has(code))
+      .sort((a, b) => age.get(a) - age.get(b));
+    const weights = new Map();
+    let ordered;
+    if (fresh.length) {
+      ordered = [...fresh, ...used];
+      for (const code of fresh) weights.set(code, ROTATION_FRESH_WEIGHT);
+    } else {
+      ordered = used;
+      used.forEach((code, index) => weights.set(
+        code,
+        Math.max(1, ROTATION_FRESH_WEIGHT / (2 ** index)),
+      ));
+    }
+    return {
+      codes: strict && fresh.length ? fresh : ordered,
+      weights,
+    };
+  }
+
+  function recordRotation(rotation, picks) {
+    if (!rotation || typeof rotation !== 'object' || !Array.isArray(picks)) return rotation;
+    if (!rotation.recent || typeof rotation.recent !== 'object' || Array.isArray(rotation.recent)) {
+      rotation.recent = {};
+    }
+    for (const pick of picks) {
+      const key = String(pick?.key || '');
+      const code = normalize(pick?.code);
+      if (!key || !code) continue;
+      const list = (Array.isArray(rotation.recent[key]) ? rotation.recent[key] : [])
+        .map(normalize)
+        .filter(value => value && value !== code);
+      list.push(code);
+      rotation.recent[key] = list.slice(-ROTATION_HISTORY_LIMIT);
+    }
+    return rotation;
+  }
+
   function buildYearSchedule({
     yearKey, groups, excludeCodes, classes = [], catalog = {}, rng = Math.random, track = 'sp', fast = false,
     allowOverlaps = true, strategy = 'both', timeBudgetMs = null, ordering = 'random', engine = 'tree', term = null,
+    rotation = null, rotationFallback = false,
   } = {}) {
     const list = Array.isArray(groups) && groups.length ? groups : BSCS_YEARS;
     const entry = list.find(item => item.key === yearKey);
@@ -1429,13 +1723,14 @@
     const passed = priorCodesFor(entry, list);
     const program = programForEntry(entry);
     const database = majorDatabase(program);
+    const clusterPrefixes = programCluster(database);
     const pool = electivePool({ classes: scoped, catalog: catalogSafe, passed, excluded: required });
     const electiveCodes = pool.map(item => item.code);
     const gePool = GE_ELECTIVES.filter(code => byCourse.has(code) && !required.has(normalize(code)));
     const fePool = freeElectiveCandidates({ classes: scoped, catalog: catalogSafe, passed, required });
     const livePrefixes = livePrefixesFor(scoped);
-    const electiveSelection = feWeightsFor(electiveCodes, catalogSafe, database.primary);
-    const feSelection = feWeightsFor(fePool, catalogSafe, database.primary);
+    const electiveSelection = feWeightsFor(electiveCodes, catalogSafe, database.primary, clusterPrefixes);
+    const feSelection = feWeightsFor(fePool, catalogSafe, database.primary, clusterPrefixes);
     const slots = expandSlots(entry);
     const electiveCount = slots.filter(slot => slot.kind === 'elective').length;
     const geCount = slots.filter(slot => slot.kind === 'ge').length;
@@ -1450,33 +1745,77 @@
     // Resolve each slot into candidate course codes. FE and ELECTIVE use the
     // degree-prefix/language/no-prerequisite priority order; MAJ uses the
     // same-prefix major pool first but keeps related categories in play. The
-    // final selection is de-duplicated later.
+    // final selection is de-duplicated later. Rotation history only reorders
+    // the pool; the category fill and weighting rules are unchanged.
+    const feRotationKey = rotationKeyFor(entry, { kind: 'freeElective' }, database);
+    const strictRotation = Boolean(rotation) && !rotationFallback;
+    // Strict MAJ rotation reserves one prioritized code per slot, so two MAJ
+    // slots in one schedule cannot both chase the same "best" subject. The
+    // reserved set is local to this build; the caller records the actual picks.
+    const rotationReserved = new Map();
+    const rotationSelectionFor = (key, candidateCodes, strict) => {
+      const selection = rotationCandidateCodes(
+        candidateCodes,
+        rotationRecentFor(rotation, key),
+      );
+      if (!strict || !key) return selection;
+      const reserved = rotationReserved.get(key) || new Set();
+      const choice = selection.codes.find(code => !reserved.has(code)) || selection.codes[0] || '';
+      if (choice) {
+        reserved.add(choice);
+        rotationReserved.set(key, reserved);
+      }
+      return {
+        codes: choice ? [choice] : [],
+        weights: choice ? new Map([[choice, ROTATION_FRESH_WEIGHT]]) : new Map(),
+      };
+    };
     const resolved = slots.map(slot => {
       if (slot.kind === 'ge') {
         return { slot, codes: shuffle(gePool, rng).slice(0, 6), weights: null, groups: null };
       }
       if (slot.kind === 'elective') {
+        const rotated = rotationSelectionFor(
+          feRotationKey, stratifiedCodes(electiveSelection, rng), false,
+        );
         return {
-          slot, codes: stratifiedCodes(electiveSelection, rng),
+          slot, codes: rotated.codes,
           weights: electiveSelection.weights, groups: electiveSelection.groups,
+          rotationKey: feRotationKey, rotationWeights: rotated.weights, rotationStrict: false,
         };
       }
       if (slot.kind === 'freeElective') {
+        const rotated = rotationSelectionFor(
+          feRotationKey, stratifiedCodes(feSelection, rng), false,
+        );
         return {
-          slot, codes: stratifiedCodes(feSelection, rng),
+          slot, codes: rotated.codes,
           weights: feSelection.weights, groups: feSelection.groups,
+          rotationKey: feRotationKey, rotationWeights: rotated.weights, rotationStrict: false,
         };
       }
       if (slot.kind === 'majorElective') {
         const major = majorCandidatesFor(slot, {
-          classes: scoped, catalog: catalogSafe, passed, required, database, livePrefixes,
+          classes: scoped, catalog: catalogSafe, passed, required, database,
+          livePrefixes, clusterPrefixes,
         });
         if (major.weights.size) {
-          return { slot, codes: stratifiedCodes(major, rng), weights: major.weights, groups: major.groups };
+          const majorKey = rotationKeyFor(entry, slot, database, major.categorySpecific);
+          const rotated = rotationSelectionFor(
+            majorKey, stratifiedCodes(major, rng), strictRotation,
+          );
+          return {
+            slot, codes: rotated.codes, weights: major.weights, groups: major.groups,
+            rotationKey: majorKey, rotationWeights: rotated.weights, rotationStrict: strictRotation,
+          };
         }
+        const rotated = rotationSelectionFor(
+          feRotationKey, stratifiedCodes(feSelection, rng), false,
+        );
         return {
-          slot, codes: stratifiedCodes(feSelection, rng),
+          slot, codes: rotated.codes,
           weights: feSelection.weights, groups: feSelection.groups,
+          rotationKey: feRotationKey, rotationWeights: rotated.weights, rotationStrict: false,
         };
       }
       return { slot, codes: shuffle(slot.options, rng), weights: null, groups: null };
@@ -1499,7 +1838,9 @@
       for (const group of item.groups) {
         for (const code of group.codes) codeToKey.set(code, group.key);
       }
-      categoryInfoBySubject.set(index, { shareByKey, codeToKey });
+      categoryInfoBySubject.set(index, {
+        shareByKey, codeToKey, rotationWeights: item.rotationWeights || null,
+      });
     });
     const placementsBySubject = new Map();
     resolved.forEach((item, index) => {
@@ -1567,7 +1908,8 @@
         if (!key) continue;
         const share = info.shareByKey.get(key) || 0;
         const count = categoryCounts.get(index)?.get(key) || 1;
-        total += share / count;
+        const rotation = info.rotationWeights?.get(place.code) || 1;
+        total += (share / count) * rotation;
         counted += 1;
       }
       return counted ? total / counted : 1;
@@ -1624,6 +1966,27 @@
         }
       }
     }
+    const rotationPicks = [];
+    resolved.forEach((item, index) => {
+      if (!item.rotationKey) return;
+      const place = chosen?.candidate?.[index];
+      if (place?.code) rotationPicks.push({ key: item.rotationKey, code: place.code });
+    });
+    // Strict MAJ rotation is best-effort: when a fresh-only prefix pool cannot
+    // fill its slots, rebuild once with the recent codes back in play. The
+    // fallback still prefers fresh codes; it just does not drop the schedule.
+    if (rotation && !rotationFallback) {
+      const missed = resolved.some(item => item.rotationStrict
+        && (item.slot.candidates || []).length
+        && !(item.slot.candidates || []).some(code => bestCodes.includes(code)));
+      if (missed) {
+        return buildYearSchedule({
+          yearKey, groups, excludeCodes, classes, catalog: catalogSafe, rng, track, fast,
+          allowOverlaps, strategy, timeBudgetMs, ordering, engine, term,
+          rotation, rotationFallback: true,
+        });
+      }
+    }
     return {
       ok: true,
       label: entry.label,
@@ -1640,6 +2003,7 @@
       alternatives: ranked.length,
       metrics: chosen.metrics || scheduleMetrics(bestSections),
       overlapCount,
+      rotationPicks,
       search: {
         method,
         generated: searchResult.stats?.generated || 0,
@@ -1724,6 +2088,11 @@
     return program?.name || '';
   }
 
+  function programClusterFor(programCode) {
+    const program = programForEntry({ programCode });
+    return [...programCluster(majorDatabase(program))].sort();
+  }
+
   globalThis.GradeSimPlannerSchedule = {
     BSCS_YEARS,
     GE_ELECTIVES,
@@ -1731,8 +2100,10 @@
     allCurriculumCodes,
     groupsForProgram,
     programName,
+    programClusterFor,
     priorityOf,
     buildYearSchedule,
+    recordRotation,
     pickFittingSection,
     randomizedTreeSearch,
     randomizedLookaheadSearch,

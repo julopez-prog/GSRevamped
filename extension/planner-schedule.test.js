@@ -43,6 +43,22 @@ function classesFor(codes) {
   return rows;
 }
 
+// Unique day/time slot per course, so rotation tests can make every candidate
+// feasible and detect a forced repeat rather than a genuine conflict.
+const clockText = minutes => {
+  const hour = Math.floor(minutes / 60);
+  const shown = hour % 12 || 12;
+  return `${shown}:${String(minutes % 60).padStart(2, '0')} ${hour < 12 ? 'AM' : 'PM'}`;
+};
+const spacedClassesFor = codes => codes.map((code, index) => {
+  const start = (7 + Math.floor(index / DAYS.length)) * 60;
+  return row(code, 'A', clockText(start), clockText(start + 50), DAYS[index % DAYS.length]);
+});
+const literalGroupCodes = group => group.codes.filter(code => {
+  const key = String(code).toUpperCase();
+  return !/^(GE|ELECTIVE|FE|MAJ)(\s*\d+)?$/.test(key);
+});
+
 // 1. Curriculum data matches the sheet.
 assert.strictEqual(planner.BSCS_YEARS.length, 11, 'all 2018 BSCS year/sem groups exist');
 assert.deepStrictEqual(plain(
@@ -203,6 +219,43 @@ const numericRecitChoices = planner.sectionChoices(numericRecitRows);
 assert.deepStrictEqual(plain(numericRecitChoices.map(choice => choice.section)), ['WX1R']);
 assert.deepStrictEqual(plain(numericRecitChoices[0].entries.map(entry => entry.section)), ['WX', 'WX1R'],
   'a numeric recit such as WX1R still carries its WX lecture');
+
+// 2b5. A numeric lecture alias ("X1") with the same meeting as "X" must not
+// become a standalone plan section; Room TBA only offers "X".
+const numericAliasRows = [
+  row('ENG 10', 'X', '2:30 PM', '4:00 PM', 'TTh'),
+  row('ENG 10', 'X1', '2:30 PM', '4:00 PM', 'TTh'),
+];
+const numericAliasChoices = planner.sectionChoices(numericAliasRows);
+assert.deepStrictEqual(plain(numericAliasChoices.map(choice => choice.section)), ['X'],
+  'a duplicate numeric lecture alias is dropped in favor of the base section');
+const numericAliasBuilt = planner.buildYearSchedule({
+  yearKey: '1-1',
+  groups: [{ key: '1-1', year: 1, sem: '1', codes: ['ENG 10'], slotInfo: new Map() }],
+  classes: numericAliasRows,
+  catalog: {},
+  term: 1262,
+  rng: lcg(1),
+  timeBudgetMs: 500,
+});
+assert(numericAliasBuilt.ok, 'the aliased schedule still builds');
+assert.deepStrictEqual(plain(numericAliasBuilt.sections.map(section => section.section)), ['X'],
+  'the generated schedule contains X, never its X1 alias');
+const distinctNumericRows = [
+  row('WIKA 1', 'W', '8:00 AM', '9:00 AM', 'M'),
+  row('WIKA 1', 'W1', '10:00 AM', '11:00 AM', 'T'),
+];
+assert.deepStrictEqual(
+  plain(planner.sectionChoices(distinctNumericRows).map(choice => choice.section)),
+  ['W'],
+  'a numeric lecture alias is dropped even when its echoed meeting differs',
+);
+const onlyNumericRows = [row('WIKA 1', 'W1', '10:00 AM', '11:00 AM', 'T')];
+assert.deepStrictEqual(
+  plain(planner.sectionChoices(onlyNumericRows).map(choice => choice.section)),
+  ['W1'],
+  'a numeric section stays usable when no base lecture exists',
+);
 
 // An explicit AMIS parent link also groups a component whose name does not
 // follow any section-name pattern.
@@ -780,7 +833,8 @@ for (let seed = 1; seed <= 20; seed++) {
   assert(!built.codes.includes('COMA 100'), 'the degree primary prefix does not dilute a language slot');
 }
 
-// 22. A narrow MAJ allow list is broadened to the programme's major database.
+// 22. General MAJ slots are 100% degree-prefix when that prefix is live; if it
+// is absent, the fallback is strictly the programme cluster.
 const narrowTarget = {
   key: '3-1', year: 3, sem: '1', codes: ['MAJ 1'], programCode: 'BASOCIO',
   slotInfo: new Map([['MAJ 1', { allow: ['ANTH'] }]]),
@@ -798,8 +852,26 @@ for (let seed = 1; seed <= 50; seed++) {
   assert.strictEqual(built.ok, true, built.message);
   for (const code of built.codes) narrowPicked.add(code);
 }
-assert(narrowPicked.has('ANTH 120'), 'the allow list stays in the MAJ candidate pool');
-assert(narrowPicked.has('SOC 150'), 'the programme database broadens a narrow MAJ allow list');
+assert(narrowPicked.has('SOC 150'), 'the degree-prefix major is always used when it exists');
+assert(!narrowPicked.has('ANTH 120'), 'a related major is not mixed in while the degree prefix exists');
+
+const clusterFallbackClasses = [
+  row('ANTH 120', 'A', '7:00 AM', '8:00 AM', 'M'),
+  row('HIST 110', 'A', '8:00 AM', '9:00 AM', 'T'),
+];
+const clusterFallbackPicked = new Set();
+for (let seed = 1; seed <= 50; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '3-1', groups: [majPrior, narrowTarget], classes: clusterFallbackClasses, catalog: {},
+    term: 1262, rng: lcg(seed), timeBudgetMs: 1000,
+  });
+  assert.strictEqual(built.ok, true, built.message);
+  for (const code of built.codes) clusterFallbackPicked.add(code);
+}
+assert(clusterFallbackPicked.has('ANTH 120'),
+  'when the degree prefix is absent the cluster supplies the major');
+assert(clusterFallbackPicked.has('HIST 110'),
+  'other social-science cluster prefixes remain in the fallback');
 
 // 23. A repeated-enrollment suffix such as CHE 200 (2) is dropped for search.
 const cheGroups = planner.groupsForProgram('BSCHE');
@@ -840,10 +912,10 @@ for (let seed = 1; seed <= 100; seed++) {
   const picked = built.codes.find(code => ['CMSC 165', 'MATH 100', 'STAT 100'].includes(code));
   if (picked) majorPriorityCounts[picked] = (majorPriorityCounts[picked] || 0) + 1;
 }
-assert((majorPriorityCounts['CMSC 165'] || 0) > 40,
-  'the degree-prefix major is the highest-probability pick');
-assert((majorPriorityCounts['MATH 100'] || 0) + (majorPriorityCounts['STAT 100'] || 0) > 10,
-  'related major categories still appear');
+assert.strictEqual(majorPriorityCounts['CMSC 165'] || 0, 100,
+  'the degree-prefix major is the only general MAJ category');
+assert.strictEqual((majorPriorityCounts['MATH 100'] || 0) + (majorPriorityCounts['STAT 100'] || 0), 0,
+  'related major categories are not mixed in while the degree prefix exists');
 
 // 24b. A large degree-prefix pool must not crowd every related category out of
 // the search window.
@@ -866,8 +938,8 @@ for (let seed = 1; seed <= 100; seed++) {
   if (picked.startsWith('CMSC ')) manyPrimary += 1;
   else if (picked.startsWith('MATH ') || picked.startsWith('STAT ')) manyRelated += 1;
 }
-assert(manyPrimary > manyRelated, 'the degree prefix still wins when its live pool is large');
-assert(manyRelated > 0, 'related categories still reach the search window');
+assert.strictEqual(manyPrimary, 100, 'the degree prefix wins every draw when it exists');
+assert.strictEqual(manyRelated, 0, 'related categories are not used while the degree prefix exists');
 
 // 25. BA Sociology MAJ keeps SOC highest, allows PSY/HIST/SOSC, and rejects
 // HIST 1 plus practicum/internship/seminar courses.
@@ -904,9 +976,9 @@ for (let seed = 1; seed <= 200; seed++) {
     assert(!built.codes.includes(blocked), `MAJ must not pick ${blocked}`);
   }
 }
-assert((socioMajorCounts['SOC 165'] || 0) > 80, 'SOC is the highest-probability BA Sociology MAJ');
-assert(['HIST 110', 'SOSC 10', 'PSY 140'].some(code => (socioMajorCounts[code] || 0) > 0),
-  'related social-science categories still appear');
+assert.strictEqual(socioMajorCounts['SOC 165'] || 0, 200, 'SOC is always used for BA Sociology MAJ when live');
+assert(['HIST 110', 'SOSC 10', 'PSY 140'].every(code => !(socioMajorCounts[code] || 0)),
+  'related social-science categories are not mixed in while SOC exists');
 
 // 26. FE priority: programme prefix, language without prerequisites, other
 // no-prerequisite subject, then a subject whose prerequisite is already met.
@@ -919,7 +991,7 @@ const fePriorityClasses = [
   titledRow('CMSC 165', 'Interactive Computer Graphics', 'A', '7:00 AM', '8:00 AM', 'M'),
   titledRow('SPAN 10', 'Elementary Spanish I', 'A', '8:00 AM', '9:00 AM', 'T'),
   titledRow('ANTH 10', 'Introduction to Anthropology', 'A', '9:00 AM', '10:00 AM', 'W'),
-  titledRow('MATH 100', 'Mathematics Elective', 'A', '10:00 AM', '11:00 AM', 'TH'),
+  titledRow('HIST 110', 'The Philippine Presidency', 'A', '10:00 AM', '11:00 AM', 'TH'),
   titledRow('SOC 198', 'Internship', 'A', '11:00 AM', '12:00 PM', 'F'),
   titledRow('SOC 199', 'Undergraduate Seminar', 'A', '1:00 PM', '2:00 PM', 'M'),
   titledRow('SOC 200A', 'Practicum', 'A', '2:00 PM', '3:00 PM', 'T'),
@@ -929,7 +1001,7 @@ const fePriorityCatalog = {
   'CMSC 165': { pre: [] },
   'SPAN 10': { pre: [] },
   'ANTH 10': { pre: [] },
-  'MATH 100': { pre: [['CMSC 12']] },
+  'HIST 110': { pre: [['CMSC 12']] },
   'SOC 198': { title: 'Internship', pre: [] },
   'SOC 199': { title: 'Undergraduate Seminar', pre: [] },
   'SOC 200A': { title: 'Practicum', pre: [] },
@@ -941,7 +1013,7 @@ for (let seed = 1; seed <= 200; seed++) {
     catalog: fePriorityCatalog, term: 1262, rng: lcg(seed), timeBudgetMs: 500,
   });
   const picked = built.codes.find(code =>
-    ['CMSC 165', 'SPAN 10', 'ANTH 10', 'MATH 100', 'SOC 198', 'SOC 199', 'SOC 200A'].includes(code));
+    ['CMSC 165', 'SPAN 10', 'ANTH 10', 'HIST 110', 'SOC 198', 'SOC 199', 'SOC 200A'].includes(code));
   if (picked) fePriorityCounts[picked] = (fePriorityCounts[picked] || 0) + 1;
   for (const blocked of ['SOC 198', 'SOC 199', 'SOC 200A']) {
     assert(!built.codes.includes(blocked), `FE must not pick ${blocked}`);
@@ -950,7 +1022,338 @@ for (let seed = 1; seed <= 200; seed++) {
 assert((fePriorityCounts['CMSC 165'] || 0) > (fePriorityCounts['SPAN 10'] || 0),
   'the degree-prefix FE is more likely than a language FE');
 assert((fePriorityCounts['SPAN 10'] || 0) > 0 && (fePriorityCounts['ANTH 10'] || 0) > 0
-  && (fePriorityCounts['MATH 100'] || 0) > 0,
+  && (fePriorityCounts['HIST 110'] || 0) > 0,
   'language, no-prerequisite and prerequisite-satisfied FEs all remain possible');
 
-console.log('planner-schedule.test.js: curriculum groups, randomisation, GE and free-elective rules pass');
+// 26b. Programme clusters are specific and include related non-curriculum
+// prefixes without pulling in unrelated departments.
+const agriCluster = planner.programClusterFor('BSAGRI');
+assert(['AGRI', 'ABME', 'AAE', 'ABT', 'ANSC', 'HORT', 'CRSC', 'ENT', 'PPTH', 'SOIL']
+  .every(prefix => agriCluster.includes(prefix)), 'BS Agriculture has its agriculture cluster');
+const socioCluster = planner.programClusterFor('BASOCIO');
+assert(['SOC', 'ANTH', 'PSY', 'HIST', 'POSC', 'ECON', 'SOSC', 'PHLO']
+  .every(prefix => socioCluster.includes(prefix)), 'BA Sociology has the social-science cluster');
+const csCluster = planner.programClusterFor('BSCS');
+assert(['CMSC', 'MATH', 'STAT', 'AMAT']
+  .every(prefix => csCluster.includes(prefix)), 'BS Computer Science has the computation cluster');
+const statCluster = planner.programClusterFor('BSSTAT');
+assert(['STAT', 'CMSC', 'MATH'].every(prefix => statCluster.includes(prefix)),
+  'BS Statistics reaches CMSC and MATH in its cluster');
+const cheCluster = planner.programClusterFor('BSCHE');
+assert(['CHE', 'CHEM'].every(prefix => cheCluster.includes(prefix)),
+  'BS Chemical Engineering is clustered with Chemistry');
+const chemCluster = planner.programClusterFor('BSCHEM');
+assert(['CHEM', 'CHE', 'MCB'].every(prefix => chemCluster.includes(prefix)),
+  'BS Chemistry is clustered with chemical engineering and biochemistry');
+
+// 27. FE cluster for BS Agriculture: AGRI is primary, ABME/AAE are related
+// agriculture prefixes, and the cluster takes about 70% of the draw.
+const agriFeTarget = {
+  key: '2-1', year: 2, sem: '1', codes: ['FE 1'], programCode: 'BSAGRI',
+  slotInfo: new Map([['FE 1', {}]]),
+};
+const agriFeClasses = [
+  row('AGRI 100', 'A', '7:00 AM', '8:00 AM', 'M'),
+  row('ABME 100', 'A', '8:00 AM', '9:00 AM', 'T'),
+  row('AAE 100', 'A', '9:00 AM', '10:00 AM', 'W'),
+  row('SPAN 10', 'A', '10:00 AM', '11:00 AM', 'TH'),
+  row('ANTH 10', 'A', '11:00 AM', '12:00 PM', 'F'),
+];
+const agriFeCatalog = {
+  'AGRI 100': { pre: [] }, 'ABME 100': { pre: [] }, 'AAE 100': { pre: [] },
+  'SPAN 10': { pre: [] }, 'ANTH 10': { pre: [] },
+};
+const agriFeCounts = {};
+for (let seed = 1; seed <= 200; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '2-1', groups: [agriFeTarget], classes: agriFeClasses, catalog: agriFeCatalog,
+    term: 1262, rng: lcg(seed), timeBudgetMs: 500,
+  });
+  const picked = built.codes.find(code =>
+    ['AGRI 100', 'ABME 100', 'AAE 100', 'SPAN 10', 'ANTH 10'].includes(code));
+  if (picked) agriFeCounts[picked] = (agriFeCounts[picked] || 0) + 1;
+}
+const agriClusterCount = (agriFeCounts['AGRI 100'] || 0)
+  + (agriFeCounts['ABME 100'] || 0) + (agriFeCounts['AAE 100'] || 0);
+const agriOtherCount = (agriFeCounts['SPAN 10'] || 0) + (agriFeCounts['ANTH 10'] || 0);
+assert(agriClusterCount > agriOtherCount, 'the agriculture cluster beats the non-cluster FEs');
+assert(agriClusterCount > 100, 'the cluster takes roughly 70% of the FE draw');
+assert((agriFeCounts['AGRI 100'] || 0) > (agriFeCounts['ABME 100'] || 0),
+  'the degree-prefix FE leads the related cluster');
+assert((agriFeCounts['ABME 100'] || 0) > 0 && (agriFeCounts['AAE 100'] || 0) > 0,
+  'related agriculture prefixes such as ABME and AAE remain reachable');
+
+// 28. BS Statistics cluster reaches CMSC 150 through its prerequisite corridor.
+const statFePrior = {
+  key: '1-2', year: 1, sem: '2', codes: ['CMSC 21', 'MATH 28'], slotInfo: new Map(),
+};
+const statFeTarget = {
+  key: '2-1', year: 2, sem: '1', codes: ['FE 1'], programCode: 'BSSTAT',
+  slotInfo: new Map([['FE 1', {}]]),
+};
+const statFeClasses = [
+  row('STAT 100', 'A', '7:00 AM', '8:00 AM', 'M'),
+  row('CMSC 150', 'A', '8:00 AM', '9:00 AM', 'T'),
+  row('SPAN 10', 'A', '9:00 AM', '10:00 AM', 'W'),
+];
+const statFeCatalog = {
+  'STAT 100': { pre: [] },
+  'CMSC 150': { pre: [['CMSC 21'], ['MATH 28']] },
+  'SPAN 10': { pre: [] },
+};
+let statCmscPicks = 0;
+for (let seed = 1; seed <= 100; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '2-1', groups: [statFePrior, statFeTarget], classes: statFeClasses,
+    catalog: statFeCatalog, term: 1262, rng: lcg(seed), timeBudgetMs: 500,
+  });
+  if (built.codes.includes('CMSC 150')) statCmscPicks += 1;
+}
+assert(statCmscPicks > 0, 'BS Statistics can sample the related CMSC computation subject');
+
+// 29. BS Chemical Engineering cluster includes Chemistry.
+const cheFeTarget = {
+  key: '2-1', year: 2, sem: '1', codes: ['FE 1'], programCode: 'BSCHE',
+  slotInfo: new Map([['FE 1', {}]]),
+};
+const cheFeClasses = [
+  row('CHE 100', 'A', '7:00 AM', '8:00 AM', 'M'),
+  row('CHEM 100', 'A', '8:00 AM', '9:00 AM', 'T'),
+  row('SPAN 10', 'A', '9:00 AM', '10:00 AM', 'W'),
+];
+let cheChemPicks = 0;
+for (let seed = 1; seed <= 100; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '2-1', groups: [cheFeTarget], classes: cheFeClasses, catalog: agriFeCatalog,
+    term: 1262, rng: lcg(seed), timeBudgetMs: 500,
+  });
+  if (built.codes.includes('CHEM 100')) cheChemPicks += 1;
+}
+assert(cheChemPicks > 0, 'BS Chemical Engineering can sample Chemistry as a related FE');
+
+// 30. Rotation bookkeeping is bounded, de-duplicated and moves a repeated pick
+// to the most-recent end.
+const rotationBook = { recent: {} };
+for (let index = 0; index < 26; index++) {
+  planner.recordRotation(rotationBook, [{ key: 'MAJ/TEST/SOC', code: `SOC ${100 + index}` }]);
+}
+assert.strictEqual(rotationBook.recent['MAJ/TEST/SOC'].length, 24,
+  'rotation history keeps only the last 24 picks');
+planner.recordRotation(rotationBook, [{ key: 'MAJ/TEST/SOC', code: 'SOC 120' }]);
+const rotationList = rotationBook.recent['MAJ/TEST/SOC'];
+assert.strictEqual(rotationList[rotationList.length - 1], 'SOC 120',
+  'a repeated pick moves to the end of the history');
+assert.strictEqual(rotationList.filter(code => code === 'SOC 120').length, 1,
+  'a repeated pick is not duplicated in the history');
+
+// 31. BS Statistics 3rd Year 2nd Sem must not keep inserting STAT 166. The
+// shared history alternates the two live STAT major electives.
+const statRotationGroups = planner.groupsForProgram('BSSTAT');
+const statRotation32 = statRotationGroups.find(group => group.key === '3-2');
+const statRotationClasses = spacedClassesFor([
+  ...literalGroupCodes(statRotation32), 'STAT 164', 'STAT 166',
+]);
+const statRotation = { recent: {} };
+const statPicks = [];
+for (let seed = 1; seed <= 4; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '3-2', groups: statRotationGroups, classes: statRotationClasses,
+    catalog: {}, term: 1262, rng: lcg(seed), timeBudgetMs: 2000,
+    rotation: statRotation, allowOverlaps: false,
+  });
+  assert.strictEqual(built.ok, true, built.message);
+  assert.strictEqual(built.partial, false, built.unplaced?.join(', '));
+  const pick = built.codes.find(code => code === 'STAT 164' || code === 'STAT 166');
+  assert(pick, 'the BS Statistics MAJ 2 slot picks a live STAT elective');
+  statPicks.push(pick);
+  planner.recordRotation(statRotation, built.rotationPicks);
+}
+for (let index = 1; index < statPicks.length; index++) {
+  assert.notStrictEqual(statPicks[index], statPicks[index - 1],
+    `BS Statistics MAJ 2 rotates instead of repeating ${statPicks[index - 1]}`);
+}
+assert.deepStrictEqual([...new Set(statPicks)].sort(), ['STAT 164', 'STAT 166'],
+  'both STAT 164 and STAT 166 appear across repeated generations');
+assert(statRotation.recent['MAJ/BSSTAT/STAT'].length >= 2,
+  'the BS Statistics major rotation history is recorded under its degree prefix');
+
+// 32. The three BS Statistics MAJ slots (3-1, 3-2, 4-1) share the programme
+// history, so generating the semesters in sequence does not pick one subject
+// for all three.
+const statProgramRotation = { recent: {} };
+const statProgramPicks = [];
+for (const key of ['3-1', '3-2', '4-1']) {
+  const group = statRotationGroups.find(item => item.key === key);
+  const classes = spacedClassesFor([...literalGroupCodes(group), 'STAT 164', 'STAT 166']);
+  const built = planner.buildYearSchedule({
+    yearKey: key, groups: statRotationGroups, classes, catalog: {}, term: 1262,
+    rng: lcg(7), timeBudgetMs: 2000, rotation: statProgramRotation, allowOverlaps: false,
+  });
+  assert.strictEqual(built.ok, true, built.message);
+  assert.strictEqual(built.partial, false, built.unplaced?.join(', '));
+  const pick = built.codes.find(code => code === 'STAT 164' || code === 'STAT 166');
+  assert(pick, `${key} picks a live STAT major elective`);
+  statProgramPicks.push(pick);
+  planner.recordRotation(statProgramRotation, built.rotationPicks);
+}
+assert.strictEqual(new Set(statProgramPicks).size, 2,
+  'the three BS Statistics MAJ slots use both live STAT electives');
+assert.notStrictEqual(statProgramPicks[0], statProgramPicks[1],
+  'consecutive BS Statistics semesters rotate the major elective');
+
+// 33. A controlled MAJ pool cycles through every live code before repeating.
+const rotationMajorTarget = {
+  key: '3-1', year: 3, sem: '1', codes: ['MAJ 1'], programCode: 'BASOCIO',
+  slotInfo: new Map([['MAJ 1', { title: 'Sociology Major Elective' }]]),
+};
+const rotationMajorClasses = spacedClassesFor(['SOC 150', 'SOC 165', 'SOC 175']);
+const majorCycleRotation = { recent: {} };
+const majorCyclePicks = [];
+for (let seed = 1; seed <= 3; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '3-1', groups: [rotationMajorTarget], classes: rotationMajorClasses,
+    catalog: {}, term: 1262, rng: lcg(seed), timeBudgetMs: 2000,
+    rotation: majorCycleRotation, allowOverlaps: false,
+  });
+  assert.strictEqual(built.ok, true, built.message);
+  const pick = built.codes.find(code => ['SOC 150', 'SOC 165', 'SOC 175'].includes(code));
+  assert(pick, 'the controlled MAJ slot picks a live SOC elective');
+  majorCyclePicks.push(pick);
+  planner.recordRotation(majorCycleRotation, built.rotationPicks);
+}
+assert.strictEqual(new Set(majorCyclePicks).size, 3,
+  'three MAJ generations use each live SOC elective once before repeating');
+
+// 34. Two MAJ slots in one semester never duplicate a course, and the next
+// generation still rotates a new code into the pair.
+const rotationMultiTarget = {
+  key: '3-1', year: 3, sem: '1', codes: ['MAJ 1', 'MAJ 2'], programCode: 'BASOCIO',
+  slotInfo: new Map([
+    ['MAJ 1', { title: 'Sociology Major Elective' }],
+    ['MAJ 2', { title: 'Sociology Major Elective' }],
+  ]),
+};
+const multiMajorRotation = { recent: {} };
+const multiMajorPicks = [];
+for (let seed = 1; seed <= 3; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '3-1', groups: [rotationMultiTarget], classes: rotationMajorClasses,
+    catalog: {}, term: 1262, rng: lcg(seed), timeBudgetMs: 2000,
+    rotation: multiMajorRotation, allowOverlaps: false,
+  });
+  assert.strictEqual(built.ok, true, built.message);
+  assert.strictEqual(built.partial, false, built.unplaced?.join(', '));
+  const picks = built.codes.filter(code => ['SOC 150', 'SOC 165', 'SOC 175'].includes(code));
+  assert.strictEqual(picks.length, 2, 'both MAJ slots are filled');
+  assert.strictEqual(new Set(picks).size, 2, 'two MAJ slots never share a course');
+  multiMajorPicks.push(...picks);
+  planner.recordRotation(multiMajorRotation, built.rotationPicks);
+}
+assert.strictEqual(new Set(multiMajorPicks).size, 3,
+  'the next MAJ generation rotates the remaining SOC elective into the pair');
+
+// 35. FE choices rotate too: repeated Create presses do not keep the same
+// elective.
+const feRotationTarget = {
+  key: '2-2', year: 2, sem: '2', codes: ['FE 1'], programCode: 'BASOCIO',
+  slotInfo: new Map([['FE 1', {}]]),
+};
+const feRotationClasses = spacedClassesFor([
+  'SOC 150', 'SOC 165', 'SOC 175', 'SOC 135', 'SPAN 10', 'ANTH 120',
+]);
+const feRotation = { recent: {} };
+const feRotationPicks = [];
+for (let seed = 1; seed <= 5; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '2-2', groups: [feRotationTarget], classes: feRotationClasses,
+    catalog: {}, term: 1262, rng: lcg(seed), timeBudgetMs: 2000,
+    rotation: feRotation, allowOverlaps: false,
+  });
+  assert.strictEqual(built.ok, true, built.message);
+  const pick = built.codes[0];
+  assert(pick, 'the FE slot picks a live subject');
+  feRotationPicks.push(pick);
+  planner.recordRotation(feRotation, built.rotationPicks);
+}
+for (let index = 1; index < feRotationPicks.length; index++) {
+  assert.notStrictEqual(feRotationPicks[index], feRotationPicks[index - 1],
+    `FE rotation does not repeat ${feRotationPicks[index - 1]}`);
+}
+assert(new Set(feRotationPicks).size >= 4,
+  'five FE generations use at least four different subjects');
+
+// 36. Rotation is best-effort: when the fresh code's only section conflicts,
+// the recent code is used instead of dropping the subject.
+const rotationFallbackTarget = {
+  key: '3-1', year: 3, sem: '1', codes: ['SOC 140', 'MAJ 1'], programCode: 'BASOCIO',
+  slotInfo: new Map([['MAJ 1', { title: 'Sociology Major Elective' }]]),
+};
+const rotationFallbackClasses = [
+  row('SOC 140', 'A', '7:00 AM', '8:00 AM', 'M'),
+  row('SOC 150', 'A', '8:00 AM', '9:00 AM', 'M'),
+  row('SOC 165', 'A', '7:00 AM', '8:00 AM', 'M'),
+];
+const rotationFallback = { recent: { 'MAJ/BASOCIO/SOC': ['SOC 150'] } };
+const fallbackRotationBuilt = planner.buildYearSchedule({
+  yearKey: '3-1', groups: [rotationFallbackTarget], classes: rotationFallbackClasses,
+  catalog: {}, term: 1262, rng: lcg(3), timeBudgetMs: 2000,
+  rotation: rotationFallback, allowOverlaps: false,
+});
+assert.strictEqual(fallbackRotationBuilt.ok, true, fallbackRotationBuilt.message);
+assert.strictEqual(fallbackRotationBuilt.partial, false,
+  fallbackRotationBuilt.unplaced?.join(', '));
+assert(fallbackRotationBuilt.codes.includes('SOC 150'),
+  'the recent MAJ code is used when the fresh code cannot fit');
+assert(!fallbackRotationBuilt.codes.includes('SOC 165'),
+  'the conflicting fresh MAJ code is not forced into the schedule');
+
+// 37. Rotation never opens the programme cluster while a same-prefix subject
+// exists.
+const clusterGuardTarget = {
+  key: '3-1', year: 3, sem: '1', codes: ['MAJ 1'], programCode: 'BASOCIO',
+  slotInfo: new Map([['MAJ 1', { title: 'Sociology Major Elective' }]]),
+};
+const clusterGuardBuilt = planner.buildYearSchedule({
+  yearKey: '3-1', groups: [clusterGuardTarget],
+  classes: spacedClassesFor(['SOC 135', 'ANTH 120']),
+  catalog: {}, term: 1262, rng: lcg(4), timeBudgetMs: 2000, allowOverlaps: false,
+  rotation: { recent: { 'MAJ/BASOCIO/SOC': ['SOC 150', 'SOC 165', 'SOC 175'] } },
+});
+assert.strictEqual(clusterGuardBuilt.ok, true, clusterGuardBuilt.message);
+assert(clusterGuardBuilt.codes.includes('SOC 135'),
+  'the remaining degree-prefix major is used first');
+assert(!clusterGuardBuilt.codes.includes('ANTH 120'),
+  'the cluster stays out while the degree prefix has a live candidate');
+
+// 38. A programme with several MAJ slots in one semester rotates them as a
+// group: three distinct BIO electives now, a different mix next time.
+const bioRotationGroups = planner.groupsForProgram('BSBIO');
+const bioRotationGroup = bioRotationGroups.find(group => group.key === '4-1');
+const bioMajorCodes = ['BIO 125', 'BIO 130A', 'BIO 131', 'BIO 134'];
+const bioRotationClasses = spacedClassesFor([
+  ...literalGroupCodes(bioRotationGroup), ...bioMajorCodes,
+]);
+const bioRotation = { recent: {} };
+const bioGenerationPicks = [];
+for (let seed = 1; seed <= 2; seed++) {
+  const built = planner.buildYearSchedule({
+    yearKey: '4-1', groups: bioRotationGroups, classes: bioRotationClasses,
+    catalog: {}, term: 1262, rng: lcg(seed), timeBudgetMs: 2000,
+    rotation: bioRotation, allowOverlaps: false,
+  });
+  assert.strictEqual(built.ok, true, built.message);
+  assert.strictEqual(built.partial, false, built.unplaced?.join(', '));
+  const picks = built.rotationPicks
+    .filter(pick => pick.key === 'MAJ/BSBIO/BIO')
+    .map(pick => pick.code);
+  assert.strictEqual(picks.length, 3, 'the BSBIO MAJ slots are filled');
+  assert.strictEqual(new Set(picks).size, picks.length, 'BSBIO MAJ slots never duplicate a course');
+  bioGenerationPicks.push(picks);
+  planner.recordRotation(bioRotation, built.rotationPicks);
+}
+assert.strictEqual(new Set(bioGenerationPicks[0]).size, 3,
+  'three BSBIO MAJ slots use three distinct BIO electives');
+assert(new Set(bioGenerationPicks.flat()).size > 3,
+  'the next BSBIO generation rotates a different BIO elective into the group');
+
+console.log('planner-schedule.test.js: curriculum groups, randomisation, GE/free-elective rules and MAJ/FE rotation pass');

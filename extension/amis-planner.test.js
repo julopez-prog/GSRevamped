@@ -515,11 +515,12 @@ async function page(pages, tokenChange = false) {
     && /estimateClassRefreshMs/.test(roomSource),
     'class refresh shows an estimated finish below the stopwatch');
   assert(/data-gradesim-class-refresh-tip/.test(roomSource) && /AMIS tip:/.test(roomSource)
-    && /504 Bad Gateway/.test(roomSource) && /COIs and department consents/.test(roomSource),
-    'the red block carries a concise AMIS 101 tip');
+    && /504 Bad Gateway/.test(roomSource) && /Google Chrome if you are on a Mac/.test(roomSource)
+    && /RoomTBA to plan your walking routes/.test(roomSource),
+    'the red block carries the updated AMIS tip list');
   assert(/classRefreshTipTimer/.test(roomSource) && /startAmisTipRotation/.test(roomSource)
-    && /}, 3000\)/.test(roomSource),
-    'AMIS tips rotate to the next phrase every three seconds');
+    && /}, 2000\)/.test(roomSource),
+    'AMIS tips rotate to the next phrase every two seconds');
   assert(/CLASS_REFRESH_MIN_MS = 5000/.test(roomSource) && /classRefreshFinishTimer/.test(roomSource),
     'the refresh overlay is held for at least five seconds');
   assert(/PREDICT MY NEXT SEMESTER SCHEDULE/.test(roomSource)
@@ -621,6 +622,11 @@ async function page(pages, tokenChange = false) {
   const scheduleSource = source('planner-schedule');
   assert(/BSCS_YEARS/.test(scheduleSource) && /GE_ELECTIVES/.test(scheduleSource), 'the 2018 BSCS table and GE list are embedded');
   assert(/function buildYearSchedule\(/.test(scheduleSource), 'the schedule builder is available to the planner');
+  assert(/function recordRotation\(/.test(scheduleSource) && /function rotationCandidateCodes\(/.test(scheduleSource),
+    'MAJ and FE picks rotate across Create presses');
+  assert(/gradesimPlannerRotation/.test(roomSource) && /rotation: plannerRotation/.test(roomSource)
+    && /recordRotation\(plannerRotation, built\.rotationPicks\)/.test(roomSource),
+    'Create presses share one per-programme rotation history in session storage');
   assert(/function pickFittingSection\(/.test(scheduleSource), 'the planner can place a single subject');
   assert(/function randomizedRepairSearch\(/.test(scheduleSource), 'random restarts and local repair are the primary data-driven method');
   assert(/function strictlyValidCandidate\(/.test(scheduleSource), 'only hard-constraint-valid schedules are retained');

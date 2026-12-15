@@ -46,6 +46,7 @@
   const CLASS_REFRESH_MIN_MS = 5000;
   const CUSTOM_KEY = '__custom__';
   const CUSTOM_SESSION_KEY = 'gradesimPlannerCustomSubjects';
+  const ROTATION_SESSION_KEY = 'gradesimPlannerRotation';
   const REVEAL_SESSION_KEY = 'gradesimPendingReveal';
   const REVEAL_MIN_MS = 5200;
   const REVEAL_HEADLINE = 'CONGRATULATIONS (or not) THIS WILL BE YOUR SCHEDULE FOR AMIS';
@@ -55,16 +56,36 @@
     clap: 'media/clap.mp3',
   };
   const AMIS_TIPS = [
-    'Use 1–3 AMIS tabs; log in 5–7 minutes early because 504 Bad Gateway is common.',
-    'If Bad Gateway loops, refresh or hard-refresh until the loading screen appears.',
-    'If Enlist buttons are pale, switch Enrollment pages until they become active.',
-    'After Enlist All, keep the loading tab open and check results in another tab.',
-    'Secure COIs and department consents a week early; prepare two backup sections.',
-    'Check bookmarked sections after the previous batch; lower enrollment means a better chance.',
-    'Use at most two browsers, and log in only your UP Mail account.',
-    'Bookmark api-amis.uplb.edu.ph/api/auth/google to open the dashboard after login.',
-    'AMIS is still under development; report bugs through the AMIS Support GForm.',
-    'Try AMISSU and UPLB AMIS Schedule Extractor to build and export schedules.',
+    'Log into AMIS using Google Chrome if you are on a Mac because Safari is not supported.',
+    'Log into AMIS around 5 to 7 minutes before your enlistment schedule starts to secure an active session.',
+    'Bookmark the direct Google authentication link so you can jump straight into your dashboard during heavy traffic.',
+    'Keep only 1 to 3 AMIS tabs open at once to avoid overwhelming your browser during enlistment.',
+    'Press Ctrl + Shift + R to hard refresh the page if you get stuck in a 504 Bad Gateway login loop.',
+    'Switch to another sidebar tab and return to the Enlistment Module if your Enlist buttons appear inactive.',
+    'Do not close a tab that is still loading after you click Enlist All because the system is processing your request.',
+    'Open a second tab to check if your courses went through while your first tab is still loading.',
+    'Increase the Number of items dropdown to 20 when searching for classes so you can view more sections at once.',
+    'Remember that bookmarked classes are only saved on your list and do not guarantee a slot until enlisted.',
+    'Be careful when clicking the Remove button on a bookmarked course because it deletes the class immediately without a prompt.',
+    'Check the slot counts of your bookmarked courses after the previous batch finishes to spot open sections.',
+    'Apply for Consent of Instructor or Departmental Consent at least a week before enlistment begins.',
+    'Prepare at least two backup sections for courses that require consent in case your first choice fills up.',
+    'Cancel a pending Consent of Instructor application if you decide to apply for a different section of the same course.',
+    'Write a polite and concise appeal that includes your degree program and standing when requesting instructor consent.',
+    "Check your department's official social media page to confirm if they require departmental consent even when you have the prerequisites.",
+    'Use the Academic Catalog to check course prerequisites and semester offerings while planning your subjects.',
+    'Verify your allowed maximum units in the Enlistment Module so you do not accidentally overload.',
+    'Click the Finalize Schedule button once your classes are complete so your enlistment is processed properly.',
+    'Double check every section before typing CONFIRM because finalized classes can only be removed through official dropping.',
+    'Request prerogative enrollment during the Change of Matriculation period if you end up underloaded after general registration.',
+    'Visit the actual classroom before class starts to politely ask the instructor if they accept face-to-face prerogatives.',
+    'Submit an official prerogative request in AMIS after getting verbal approval from your instructor.',
+    'Avoid submitting multiple prerogative requests for the same class or approaching an instructor while another class is ongoing.',
+    'Use helper tags like Graduating or Underload when filing a prerogative appeal in AMIS to highlight your priority.',
+    'Check the UPLB Digital Transformation Program page for official announcements regarding finalization and enlistment rules.',
+    'Check RoomTBA to locate your assigned lecture halls and laboratory rooms across the campus map before classes start.',
+    'Use RoomTBA to plan your walking routes between buildings so you can avoid being late for back-to-back classes.',
+    'Check the Enlistment Warnings box at the top of the schedule grid to verify that your subjects have no time conflicts.',
   ];
   const HISTORY_LIMIT = 50;
   const APPLY_STALE_MS = 3 * 60 * 1000;
@@ -341,6 +362,36 @@
       else globalThis.sessionStorage?.removeItem?.(key);
     } catch { /* optional */ }
   };
+
+  // Recent MAJ/FE picks per programme. The schedule engine is stateless, so
+  // without this the same convenient section can win every Create press.
+  function readRotationHistory() {
+    const empty = { recent: {} };
+    try {
+      const raw = readSession(ROTATION_SESSION_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      const source = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.recent : null;
+      if (!source || typeof source !== 'object' || Array.isArray(source)) return empty;
+      const recent = {};
+      for (const [key, list] of Object.entries(source)) {
+        if (!Array.isArray(list)) continue;
+        const codes = list.map(baseTextCode).filter(Boolean).slice(-24);
+        if (codes.length) recent[key] = codes;
+      }
+      return { recent };
+    } catch { return empty; }
+  }
+
+  function writeRotationHistory(rotation) {
+    try {
+      const recent = rotation?.recent || {};
+      writeSession(ROTATION_SESSION_KEY, Object.keys(recent).length
+        ? JSON.stringify({ recent })
+        : '');
+    } catch { /* optional */ }
+  }
+
+  const plannerRotation = readRotationHistory();
 
   function readCustomSubjects() {
     try {
@@ -2231,7 +2282,7 @@
     classRefreshTipTimer = setInterval(() => {
       if (!classRefreshTip) return;
       classRefreshTip.textContent = `AMIS tip: ${nextAmisTip()}`;
-    }, 3000);
+    }, 2000);
   }
 
   function startClassRefreshOverlay(term = '') {
@@ -2815,6 +2866,7 @@
         engine: method.engine || 'tree',
         timeBudgetMs: 3000,
         allowOverlaps: method.allowOverlaps,
+        rotation: plannerRotation,
       });
       debugLog('method fallback', {
         yearKey,
@@ -2835,6 +2887,12 @@
       await new Promise(resolve => setTimeout(resolve, 0));  // yield between methods
     }
     built = built || fallback;
+    // Record only the schedule that is actually used. The five methods each
+    // start from the same history; recording per method would skip choices.
+    if (built?.ok && built.rotationPicks?.length && scheduleData?.recordRotation) {
+      scheduleData.recordRotation(plannerRotation, built.rotationPicks);
+      writeRotationHistory(plannerRotation);
+    }
     persistPairCache();
     debugLog('data engine result', {
       ok: built?.ok,

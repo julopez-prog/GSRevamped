@@ -66,11 +66,13 @@ The explicit **Refresh classes from AMIS** button and the automatic no-cache
 refresh cover the timetable with the same red grid as Apply to AMIS, the
 message `Please wait, refreshing classes from AMIS`, and a live stopwatch.
 Inside the red block, below the message, is an `AMIS tip:` selected from the
-AMIS 101 (Batch 2025) guidance: the 504 Bad Gateway refresh loop, inactive
-Enlist buttons, keeping the Enlist All tab open, COI timing, backup sections,
-bookmarked-section availability, the two-browser/UP Mail rule, the direct-login
-bookmark, the support form, and the recommended AMIS helpers. The tip advances
-to the next phrase every 3 seconds while the overlay remains open.
+current AMIS guidance list: Mac Chrome support, the 5–7 minute login window,
+the direct-login bookmark, 1–3 tab limit, 504 hard refresh, inactive Enlist
+buttons, Enlist All and second-tab handling, the 20-item search dropdown,
+bookmark/remove cautions, consent timing and backups, prerequisites and unit
+limits, finalization/CONFIRM warnings, prerogative steps, RoomTBA routes and
+Enlistment Warnings. The tip advances to the next phrase every 2 seconds while
+the overlay remains open.
 Below the red block is an estimated finish. The first run uses a 5-second
 complexity target (credentials + one parallel page round + O(N) mapping +
 O(N) storage); later runs use the measured `firstPageMs`, `mapMs`, `saveMs`
@@ -118,7 +120,12 @@ CPT components use the same rule: `ABE 52 B2C` and `B1C` are alternatives under
 `ABE 52 B`, never standalone subjects. Grouping uses AMIS's explicit `parent`
 link first and the section-name pattern as a fallback. The compact pattern is
 greedy so `CD11C` belongs to `CD1`, not to a non-existent `CD` lecture. A parent
-from another term is never attached to a child in this term. The planner,
+from another term is never attached to a child in this term. A numeric lecture
+echo such as `W1` or `X1` is treated as an alias whenever the live base lecture
+(`W`/`X`) exists and never becomes a standalone plan section; Room TBA only
+offers the base section, so writing the alias would make Create a Schedule
+report the course as not offered. A numeric section with no base lecture stays
+usable. The planner,
 the schedule engine and Apply validation all use the same
 `GradeSimAmis.sectionUnit`; the planner previously had its own copy that did
 not recognise `B2C`, which is why the fix could still miss in the grid.
@@ -155,27 +162,42 @@ grouping.
   field work/student teaching, and HK/PE/NSTP. The GE check uses the shared GE
   detector, the BSCS GE list and the catalog title, so a GE cannot enter
   through FE or MAJ.
-- **FE priority:** every live course outside the entire curriculum that passes
-  the exclusion and prerequisite checks is grouped into five categories, in
-  this order: same prefix as the degree programme (with or without a satisfied
-  prerequisite), language without prerequisites, other no-prerequisite
-  subject, prerequisite already satisfied by an earlier curriculum term, and
-  unknown catalog data. The category totals are normalised to 50% / 20% / 15%
-  / 10% / 5% over whichever categories have live sections, so a small
-  programme-prefix pool still beats a large unrelated pool.
-- **MAJ priority:** the degree programme's prefix is the highest-probability
-  category (about 65%), but the related pool still receives about 35%. The
-  related pool comes from the slot's `allow`/`options`, live category tokens in
-  the slot title (`Elective (SOSC)`, `MATH Major Elective`), the programme's
-  specialization pools, and its major database. Courses already listed
+- **FE priority and cluster:** every live course outside the entire curriculum
+  that passes the exclusion and prerequisite checks falls into six categories:
+  degree-prefix course (43%), related programme-cluster course (27%), language
+  without prerequisites (11%), other no-prerequisite course (9%),
+  prerequisite already satisfied by an earlier curriculum term (7%), and
+  unknown catalog data (3%). The cluster (70%) is built by
+  `programClusterFor()` from the degree's primary prefix, strong major/support
+  prefixes, allow/specialization prefixes, mapped academic families, and
+  related course prefixes. Examples: BS Agriculture with ABME/AAE/ABT/ANSC/
+  HORT/CRSC/ENT/PPTH/SOIL; BS Statistics with CMSC/MATH/AMAT; BS Chemical
+  Engineering with Chemistry (`CHEM`/`CHE`); BA Sociology with ANTH/PSY/HIST/
+  POSC/ECON/SOSC/PHLO. Category totals are normalised over whichever
+  categories have live sections, so a small degree-prefix pool keeps its share
+  against a large unrelated pool.
+- **MAJ priority:** the degree programme's prefix is scanned across the entire
+  live subject database. If any live subject with that prefix exists outside
+  the curriculum, general MAJ slots use **100% degree-prefix** candidates. If
+  none exists, the fallback is **strictly the programme's academic cluster** —
+  never unrelated allow-list or database prefixes. Courses already listed
   anywhere in the curriculum are excluded, as are GEs and non-elective titles.
-  A language or statistics slot keeps its own allow list instead of adding the
-  degree prefix. The finalist choice divides each category's share by how many
-  finalists actually offer that category, so a one-code primary pool cannot
-  become the only option. If no major candidate is available, the slot falls
-  back to the FE pool.
+  A language or statistics slot keeps its own allow list category instead of
+  being replaced by the degree prefix. If neither the prefix nor the cluster
+  has a candidate, the slot falls back to the FE pool.
 - Duplicate flexible picks are removed by the finalist filter and local repair,
   so two FE or MAJ slots do not choose the same subject.
+- **Rotation:** the planner keeps a per-programme history in `sessionStorage`
+  (`gradesimPlannerRotation`), shared by every Create press for that programme.
+  General MAJ slots use `MAJ/<program>/<prefix>`, language/statistics slots use
+  `MAJ/<program>/<scope>`, and FE/`ELECTIVE` slots use `FE/<program>`. Codes not
+  seen yet are preferred; strict MAJ rotation reserves a distinct fresh code per
+  slot so two MAJ slots in one schedule cannot chase the same subject. If the
+  fresh pool cannot be placed, the builder retries once with recent codes. FE
+  rotation is fresh-first with a recent fallback. Once a whole pool has been
+  used, the least-recently-used code is favoured so the next cycle keeps
+  rotating. The history keeps the last 24 picks per category and stays in
+  session storage, never in `chrome.storage.local`.
 - The curriculum bar shows `FE 1`/`MAJ 1` as labels; Create a Schedule fills
   them with actual course codes. The generated list displays codes only.
 
