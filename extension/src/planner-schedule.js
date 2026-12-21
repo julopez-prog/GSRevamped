@@ -131,24 +131,38 @@
   // it, so both are used. The compact pattern is greedy so CD11C belongs to
   // CD1, not to a non-existent CD lecture. CPT components use the same shape
   // (ABE 52 B2C is the CPT child of ABE 52 B).
-  const parentOfSection = value => {
+  const parentCandidatesOf = value => {
     const section = normalize(value);
+    const out = [];
+    const addChain = base => {
+      let current = normalize(base);
+      if (!/[A-Z]/.test(current)) return;
+      while (current && current !== section) {
+        if (!out.includes(current)) out.push(current);
+        if (!/\d$/.test(current)) break;
+        current = current.slice(0, -1);
+      }
+    };
     const hyphenated = section.match(/^(.+)-\d+[A-Z]+$/);
-    if (hyphenated?.[1]) return hyphenated[1];
+    if (hyphenated?.[1]) { addChain(hyphenated[1]); return out; }
     // Recit suffix before the compact pattern: AB1R belongs to AB1 (or AB if
     // AB1 is absent), not directly to AB. This also keeps WX1R -> WX1 -> WX.
-    if (section.endsWith('R') && section.length > 1) return section.slice(0, -1);
+    if (section.endsWith('R') && /[A-Z]/.test(section.slice(0, -1))) {
+      addChain(section.slice(0, -1));
+      return out;
+    }
+    // Require a leading letter so numeric-only lab sections such as CHEM
+    // 18.1's 10L..16L stay standalone instead of becoming children of "1".
     const compactChild = section.match(/^(.+)\d+[A-Z]+$/);
-    if (compactChild?.[1]) return compactChild[1];
-    return null;
+    if (compactChild?.[1]) addChain(compactChild[1]);
+    return out;
   };
+  const parentOfSection = value => parentCandidatesOf(value)[0] || null;
 
   const parentSectionIn = (section, known) => {
-    const first = parentOfSection(section);
-    if (!first) return null;
-    const stripped = first.replace(/\d+$/, '');
-    for (const candidate of [first, stripped]) {
-      if (candidate && candidate !== section && known.has(candidate)) return candidate;
+    const value = normalize(section);
+    for (const candidate of parentCandidatesOf(value)) {
+      if (candidate && candidate !== value && known.has(candidate)) return candidate;
     }
     return null;
   };
@@ -260,14 +274,53 @@
       if (parent && parent !== section && !explicitParent.has(section)) explicitParent.set(section, parent);
     }
     const known = new Set(bySection.keys());
+    const lectureSections = [...known].filter(candidate =>
+      (bySection.get(candidate) || []).some(row => normalize(row.type || 'LEC') === 'LEC'));
+    const lectureKnown = new Set(lectureSections);
+    const componentTypes = new Set(['LAB', 'CPT', 'RCT', 'REC', 'RECIT', 'IND']);
     const childOf = new Map();
     const children = new Map();
     for (const section of known) {
+      const own = bySection.get(section) || [];
+      const lectureOnly = own.length > 0
+        && own.every(row => normalize(row.type || 'LEC') === 'LEC');
       // AMIS's `parent` link is authoritative when it points at a known
       // section. The section-name pattern is the fallback for rows that omit
       // `parent` (not every CPT/recit name follows the same convention).
+      // A lecture-only section is never a child of another section: without
+      // this guard BMS 302 TBA1L (LEC) looked like a child of its TBA (LAB)
+      // section and both became circular plan choices.
       const explicit = explicitParent.get(section);
-      const parent = explicit && known.has(explicit) ? explicit : parentSectionIn(section, known);
+      let parent = !lectureOnly && explicit && known.has(explicit) ? explicit : null;
+      if (!parent && !lectureOnly) {
+        parent = parentSectionIn(section, lectureKnown);
+        // Digits-only, activity-letter, and reversed component names have no
+        // parent Room TBA's patterns recognize. Resolve them by lecture name
+        // only when this section's own rows are components, never for numeric
+        // lecture aliases such as X1 or for ordinary lecture sections.
+        if (!parent && own.some(row => componentTypes.has(normalize(row.type || '')))) {
+          parent = lectureSections
+            .filter(candidate => candidate !== section
+              && section.startsWith(candidate) && /^\d+$/.test(section.slice(candidate.length)))
+            .sort((a, b) => b.length - a.length)[0] || null;
+          if (!parent) {
+            // Activity-letter suffix: CHEM 192 EF1L under EF1, VMED 311/312
+            // TBAL under TBA, VEPI 226 TBA under TB.
+            parent = lectureSections
+              .filter(candidate => candidate !== section
+                && section.startsWith(candidate) && /^[A-Z]+$/.test(section.slice(candidate.length)))
+              .sort((a, b) => b.length - a.length)[0] || null;
+          }
+          if (!parent) {
+            // Reversed placeholder lab: VPHY 243 TBA under TBA1, BMS 302 TBA
+            // under TBA1L.
+            const reversed = lectureSections.filter(candidate => candidate !== section
+              && candidate.startsWith(section)
+              && /^(?:\d+[A-Z]*|[A-Z]+)$/.test(candidate.slice(section.length)));
+            if (reversed.length === 1) parent = reversed[0];
+          }
+        }
+      }
       childOf.set(section, parent);
       if (parent) {
         if (!children.has(parent)) children.set(parent, []);
@@ -825,20 +878,22 @@
   };
 
   const sameUnitPair = (a, b) => {
-    if (a === b) return true;
-    const parentA = parentOfSection(a);
-    const parentB = parentOfSection(b);
-    if (parentA && parentA === b) return true;
-    if (parentB && parentB === a) return true;
-    // A recit such as WX1R can point at WX1 while the lecture is WX.
-    const strippedA = parentA?.replace(/\d+$/, '');
-    const strippedB = parentB?.replace(/\d+$/, '');
-    if (strippedA && strippedA === b) return true;
-    if (strippedB && strippedB === a) return true;
-    // Two different child alternatives of one lecture are not one unit.
-    if (parentA && parentB && parentA === parentB) return false;
-    if (strippedA && strippedB && strippedA === strippedB) return false;
-    return unitOfSection(a) === unitOfSection(b);
+    const left = normalize(a);
+    const right = normalize(b);
+    if (left === right) return true;
+    const squash = value => normalize(value).replace(/[^A-Z0-9]/g, '');
+    // Room TBA's dashed live aliases (B-1C, UV1-1R) are the same sections.
+    if (squash(left) === squash(right)) return true;
+    const chainA = [left, ...parentCandidatesOf(left)];
+    const chainB = [right, ...parentCandidatesOf(right)];
+    // One section is parent/ancestor of the other; two sibling alternatives
+    // that only share a lecture are not one unit.
+    if (chainA.includes(right) || chainB.includes(left)) return true;
+    // Activity-letter suffix or reversed placeholder pair:
+    // CHEM 192 EF1/EF1L, VMED 311 TBA/TBAL, VEPI 226 TB/TBA, BMS 302 TBA1L/TBA.
+    const related = (shortSection, longSection) => longSection.startsWith(shortSection)
+      && /^(?:\d+[A-Z]+|[A-Z]+)$/.test(longSection.slice(shortSection.length));
+    return related(left, right) || related(right, left);
   };
 
   // The deterministically meaningful part of a schedule, used to compare runs

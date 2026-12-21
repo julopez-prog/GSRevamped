@@ -6,6 +6,8 @@
   const ENROLLMENT_URL = 'https://amis.uplb.edu.ph/student/enrollment';
   const APPLY_STORAGE_KEY = 'amisApplySchedule';
   const APPLY_NOTICE_KEY = 'amisApplyNotice';
+  const AUTH_STORAGE_KEY = 'amisAuthState';
+  const LOGIN_REQUIRED_MESSAGE = 'Log in first before using the planner';
   const WAIT_MESSAGE = 'Please wait for the program to apply your schedule. Do not close or refresh.';
   const APPLY_STALE_MS = 3 * 60 * 1000;
   const DONE_MESSAGE = 'New schedule application done.';
@@ -17,26 +19,101 @@
   const SEARCH_RETRY_WINDOW = 2200;
   const LAST_TAB_KEY = 'amisPlannerTab';
   const BASE = 'https://api-amis.uplb.edu.ph/api';
+  // Same AMIS guidance list used by the Room TBA class-refresh red grid.
+  const AMIS_TIPS = [
+    'Log into AMIS using Google Chrome if you are on a Mac because Safari is not supported.',
+    'Log into AMIS around 5 to 7 minutes before your enlistment schedule starts to secure an active session.',
+    'Bookmark the direct Google authentication link so you can jump straight into your dashboard during heavy traffic.',
+    'Keep only 1 to 3 AMIS tabs open at once to avoid overwhelming your browser during enlistment.',
+    'Press Ctrl + Shift + R to hard refresh the page if you get stuck in a 504 Bad Gateway login loop.',
+    'Switch to another sidebar tab and return to the Enlistment Module if your Enlist buttons appear inactive.',
+    'Do not close a tab that is still loading after you click Enlist All because the system is processing your request.',
+    'Open a second tab to check if your courses went through while your first tab is still loading.',
+    'Increase the Number of items dropdown to 20 when searching for classes so you can view more sections at once.',
+    'Remember that bookmarked classes are only saved on your list and do not guarantee a slot until enlisted.',
+    'Be careful when clicking the Remove button on a bookmarked course because it deletes the class immediately without a prompt.',
+    'Check the slot counts of your bookmarked courses after the previous batch finishes to spot open sections.',
+    'Apply for Consent of Instructor or Departmental Consent at least a week before enlistment begins.',
+    'Prepare at least two backup sections for courses that require consent in case your first choice fills up.',
+    'Cancel a pending Consent of Instructor application if you decide to apply for a different section of the same course.',
+    'Write a polite and concise appeal that includes your degree program and standing when requesting instructor consent.',
+    "Check your department's official social media page to confirm if they require departmental consent even when you have the prerequisites.",
+    'Use the Academic Catalog to check course prerequisites and semester offerings while planning your subjects.',
+    'Verify your allowed maximum units in the Enlistment Module so you do not accidentally overload.',
+    'Click the Finalize Schedule button once your classes are complete so your enlistment is processed properly.',
+    'Double check every section before typing CONFIRM because finalized classes can only be removed through official dropping.',
+    'Request prerogative enrollment during the Change of Matriculation period if you end up underloaded after general registration.',
+    'Visit the actual classroom before class starts to politely ask the instructor if they accept face-to-face prerogatives.',
+    'Submit an official prerogative request in AMIS after getting verbal approval from your instructor.',
+    'Avoid submitting multiple prerogative requests for the same class or approaching an instructor while another class is ongoing.',
+    'Use helper tags like Graduating or Underload when filing a prerogative appeal in AMIS to highlight your priority.',
+    'Check the UPLB Digital Transformation Program page for official announcements regarding finalization and enlistment rules.',
+    'Check RoomTBA to locate your assigned lecture halls and laboratory rooms across the campus map before classes start.',
+    'Use RoomTBA to plan your walking routes between buildings so you can avoid being late for back-to-back classes.',
+    'Check the Enlistment Warnings box at the top of the schedule grid to verify that your subjects have no time conflicts.',
+  ];
   const data = globalThis.GradeSimAmis;
   let localPending = null;
   let live = null;
   // The class cache must survive AMIS page loads: schedule generation on the
   // planner reads it, so wiping it here emptied every schedule run.
-  let previousToken = localStorage.getItem('auth._token.local');
+  function readAuthToken() {
+    try {
+      const token = localStorage.getItem('auth._token.local');
+      return token && token !== 'false' ? token : null;
+    } catch { return null; }
+  }
+  let rejectedToken = null;
+  function activeAuthToken() {
+    const token = readAuthToken();
+    return token && token !== rejectedToken ? token : null;
+  }
+  // AMIS can render its login screen even when a stale localStorage token is
+  // still present (for example after a server-side session timeout). Never
+  // trust the token alone before starting or resuming an apply.
+  function amisLoginPageVisible() {
+    try {
+      const path = String(globalThis.location?.pathname || '');
+      if (/^\/(?:login|signin|auth)(?:\/|$)/i.test(path)) return true;
+      if (hasEnrollmentSection()) return false;
+      const controls = [...(document.querySelectorAll?.('button,a,[role="button"]') || [])];
+      if (controls.some(control => /^LOGIN WITH UPMAIL$/i.test(buttonText(control)) && visible(control))) return true;
+      const text = String(document.body?.textContent || '');
+      return /WELCOME TO UPLB AMIS/i.test(text) && /LOGIN WITH UPMAIL/i.test(text);
+    } catch { return false; }
+  }
+  function amisLoggedIn() {
+    return Boolean(activeAuthToken()) && !amisLoginPageVisible();
+  }
+  let previousToken = readAuthToken();
+  let lastReportedAuth = Boolean(previousToken);
+  let authLocked = false;
+  let applySessionLost = false;
+  let launcherBusy = false;
   let liveSender = null;
   chrome.storage.onChanged?.addListener((changes, areaName) => {
-    if (areaName === 'local' && changes.amisInstructors) liveSender?.();
+    if (areaName === 'local' && changes.amisInstructors) {
+      // A background/local refresh replaced the class cache; do not keep
+      // posting an older in-page fallback copy.
+      live = null;
+      liveSender?.();
+    }
   });
 
   async function get(path) {
-    const token = localStorage.getItem('auth._token.local');
-    if (!token || token === 'false') throw new Error('Log in to AMIS, then try again.');
+    const token = activeAuthToken();
+    if (!token) {
+      void handleLoggedOut('api-no-token', { announce: true });
+      throw new Error(LOGIN_REQUIRED_MESSAGE);
+    }
     const headers = { Accept: 'application/json', Authorization: token.startsWith('Bearer ') ? token : `Bearer ${token}` };
     const session = localStorage.getItem('x-session-id');
     if (session) headers['X-Session-Id'] = session;
     const response = await fetch(`${BASE}${path}`, { headers, credentials: 'include', signal: AbortSignal.timeout(30000) });
     if (response.status === 401 || response.status === 403) {
-      throw new Error('Log in to AMIS, then try again.');
+      rejectedToken = readAuthToken();
+      void handleLoggedOut('api-unauthorized', { announce: true });
+      throw new Error(LOGIN_REQUIRED_MESSAGE);
     }
     if (!response.ok) throw new Error('AMIS couldn’t load the classes. Try again.');
     return response.json();
@@ -46,7 +123,8 @@
   // worker so the multi-megabyte class list never blocks this page.
   async function fetchInstructorsLocally(term) {
     const started = Date.now();
-    const token = localStorage.getItem('auth._token.local');
+    const token = activeAuthToken();
+    if (!token) throw new Error(LOGIN_REQUIRED_MESSAGE);
     const names = Object.create(null);
     const classes = [];
     for (let page = 1; ; page++) {
@@ -63,7 +141,7 @@
       if (page === last) break;
       await new Promise(resolve => setTimeout(resolve, 400));
     }
-    if (token !== localStorage.getItem('auth._token.local')) throw new Error('Your AMIS session changed. Try again.');
+    if (token !== activeAuthToken()) throw new Error(LOGIN_REQUIRED_MESSAGE);
     const fetchedAt = Date.now();
     live = { term: Number(term), classes, fetchedAt };
     // Only replace the cache after every page succeeded. Removing it first
@@ -80,14 +158,18 @@
   }
 
   function classCredentials() {
-    const token = localStorage.getItem('auth._token.local');
-    if (!token || token === 'false') return null;
+    if (!amisLoggedIn()) return null;
+    const token = activeAuthToken();
+    if (!token) return null;
     return { token, sessionId: localStorage.getItem('x-session-id') || '' };
   }
 
   async function requestClassRefresh(term, { wait = true } = {}) {
     const credentials = classCredentials();
-    if (!credentials) return { ok: false, error: 'Log in to AMIS, then try again.' };
+    if (!credentials) {
+      void handleLoggedOut('request-without-token', { announce: true });
+      return { ok: false, error: LOGIN_REQUIRED_MESSAGE };
+    }
     try {
       const result = await chrome.runtime.sendMessage({ type: 'AMIS_INSTRUCTORS_REFRESH', term, wait, ...credentials });
       if (result) return result;
@@ -152,7 +234,9 @@
   // Explicit Refresh and the silent post-Create refresh are the recache points.
   async function autoRefreshClassesOnLoad() {
     try {
+      if (!amisLoggedIn()) return;
       await pageIdle();
+      if (!amisLoggedIn()) return;
       // Do not compete with a schedule application that is using AMIS right now.
       const apply = await chrome.storage.local.get('amisApplySchedule').catch(() => null);
       if (apply?.amisApplySchedule?.active) return;
@@ -300,7 +384,21 @@
     return [...byCourse.values()];
   }
 
-  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  function checkApplySession() {
+    if (!applyRunning) return;
+    if (applySessionLost || !amisLoggedIn()) {
+      applySessionLost = true;
+      throw new Error(LOGIN_REQUIRED_MESSAGE);
+    }
+  }
+  const pause = ms => new Promise((resolve, reject) => setTimeout(() => {
+    try {
+      checkApplySession();
+      resolve();
+    } catch (error) {
+      reject(error);
+    }
+  }, ms));
   const visible = el => !!el && el.isConnected !== false && (el.getClientRects?.().length ?? 1) > 0;
   const CONTROL_SELECTOR = 'button,a,[role="button"],input[type="button"],input[type="submit"]';
   const buttonText = el => {
@@ -312,29 +410,43 @@
     return text === label || text.startsWith(`${label} `);
   };
 
-  function showApplyOverlay(active, message = WAIT_MESSAGE) {
-    isApplyingLock = active;
-    launcher.disabled = active;
-    if (dialogControls) {
+  function setDialogControlsLocked(locked) {
+    if (!dialogControls) return;
+    if (locked) {
       for (const control of dialogControls) {
-        if (active) {
-          if (!dialogControlState.has(control)) {
-            dialogControlState.set(control, {
-              disabled: Boolean(control.disabled),
-              ariaDisabled: control.getAttribute?.('aria-disabled') ?? null,
-            });
-          }
-          if ('disabled' in control) control.disabled = true;
-          control.setAttribute?.('aria-disabled', 'true');
-        } else {
-          const previous = dialogControlState.get(control);
-          if (previous && 'disabled' in control) control.disabled = previous.disabled;
-          if (previous?.ariaDisabled == null) control.removeAttribute?.('aria-disabled');
-          else control.setAttribute?.('aria-disabled', previous.ariaDisabled);
+        if (!dialogControlState.has(control)) {
+          dialogControlState.set(control, {
+            disabled: Boolean(control.disabled),
+            ariaDisabled: control.getAttribute?.('aria-disabled') ?? null,
+          });
         }
+        if ('disabled' in control) control.disabled = true;
+        control.setAttribute?.('aria-disabled', 'true');
       }
-      if (!active) dialogControlState.clear();
+      return;
     }
+    for (const control of dialogControls) {
+      const previous = dialogControlState.get(control);
+      if (previous && 'disabled' in control) control.disabled = previous.disabled;
+      if (previous?.ariaDisabled == null) control.removeAttribute?.('aria-disabled');
+      else control.setAttribute?.('aria-disabled', previous.ariaDisabled);
+    }
+    dialogControlState.clear();
+  }
+
+  function syncLauncher() {
+    if (!launcher) return;
+    const loggedIn = amisLoggedIn();
+    launcher.hidden = !loggedIn || authLocked;
+    launcher.disabled = !loggedIn || authLocked || isApplyingLock || launcherBusy;
+  }
+
+  function showApplyOverlay(active, message = WAIT_MESSAGE) {
+    const allowed = amisLoggedIn() && !authLocked;
+    active = Boolean(active) && allowed;
+    isApplyingLock = active;
+    setDialogControlsLocked(active || authLocked || !amisLoggedIn());
+    syncLauncher();
 
     let overlay = root.querySelector?.('[data-gradesim-apply-overlay]');
     if (active && !overlay) {
@@ -368,31 +480,170 @@
     showApplyOverlay(Boolean(nextState?.active), nextState?.message || WAIT_MESSAGE);
   }
 
+  let applyNoticeShownKey = '';
+  let applyNoticeShownAt = 0;
   function dismissApplyNotice(notice) {
     if (!notice) return;
-    notice.style.opacity = '0';
-    notice.style.transform = 'translateY(-6px)';
+    if (notice.style) {
+      notice.style.opacity = '0';
+      notice.style.transform = 'translateY(-6px)';
+    }
     setTimeout(() => notice.remove(), 350);
   }
 
   function showApplyNotice(message, isError = false) {
+    if (!message) return;
+    if (!amisLoggedIn() && message !== LOGIN_REQUIRED_MESSAGE) return;
+    const now = Date.now();
+    const key = `${isError ? 'error' : 'ok'}:${message}`;
+    if (applyNoticeShownKey === key && now - applyNoticeShownAt < 1200) return;
+    applyNoticeShownKey = key;
+    applyNoticeShownAt = now;
     if (applyNoticeTimer) clearTimeout(applyNoticeTimer);
     applyNoticeTimer = null;
     root.querySelector?.('[data-gradesim-apply-notice]')?.remove();
     const notice = element('div', message);
     notice.setAttribute('role', isError ? 'alert' : 'status');
     notice.setAttribute('data-gradesim-apply-notice', 'true');
-    // Below the AMIS header and click-through, so it can never cover the
-    // account menu while it is visible. It fades on its own afterwards.
-    notice.style.cssText = `position:fixed;top:72px;right:18px;z-index:2147483647;max-width:min(520px,calc(100vw - 36px));padding:12px 16px;border:1px solid ${isError ? '#dc2626' : '#86efac'};border-radius:8px;background:${isError ? '#fef2f2' : '#dcfce7'};color:${isError ? '#991b1b' : '#166534'};font:600 14px/1.4 system-ui,sans-serif;box-shadow:0 4px 16px #0002;pointer-events:none;opacity:1;transition:opacity .35s ease,transform .35s ease`;
+    // Top-right, click-through, and auto-fading. Red is reserved for errors
+    // such as a logged-out AMIS session and the blocked-action message.
+    if (notice.style) {
+      notice.style.cssText = `position:fixed;top:72px;right:18px;z-index:2147483647;max-width:min(520px,calc(100vw - 36px));padding:12px 16px;border:1px solid ${isError ? '#7f1d1d' : '#86efac'};border-radius:8px;background:${isError ? '#b91c1c' : '#dcfce7'};color:${isError ? '#fff' : '#166534'};font:600 14px/1.4 system-ui,sans-serif;box-shadow:0 4px 16px #0003;pointer-events:none;opacity:0;transform:translateY(-8px);transition:opacity .35s ease,transform .35s ease`;
+    }
     root.append(notice);
+    const reveal = () => {
+      if (!notice.style) return;
+      notice.style.opacity = '1';
+      notice.style.transform = 'translateY(0)';
+    };
+    setTimeout(reveal, 16);
     applyNoticeTimer = setTimeout(() => {
       applyNoticeTimer = null;
       dismissApplyNotice(notice);
-    }, isError ? 12000 : 6000);
+    }, isError ? 8000 : 6000);
   }
 
-  function waitUntil(check, { timeout = 30000, interval = FAST_POLL, description = 'AMIS page' } = {}) {
+  function writeAuthState(loggedIn, reason = 'token') {
+    try {
+      const result = chrome.storage.local.set({
+        [AUTH_STORAGE_KEY]: { loggedIn: Boolean(loggedIn), checkedAt: Date.now(), reason },
+      });
+      result?.catch?.(() => {});
+    } catch { /* optional */ }
+  }
+
+  function clearAmisCache() {
+    try {
+      const result = chrome.storage.local.remove(['amisInstructors', 'amisClassMeta', 'amisClassRefresh']);
+      result?.catch?.(() => {});
+    } catch { /* optional */ }
+  }
+
+  function sendEmptyCredentials() {
+    try {
+      const result = chrome.runtime.sendMessage?.({ type: 'AMIS_CLASS_CREDENTIALS', token: '' });
+      result?.catch?.(() => {});
+    } catch { /* optional */ }
+  }
+
+  function lockAuthUi() {
+    authLocked = true;
+    try {
+      if (launcher) { launcher.hidden = true; launcher.disabled = true; }
+    } catch { /* optional */ }
+    setDialogControlsLocked(true);
+    if (dialog?.open) {
+      try { dialog.close(); } catch { /* optional */ }
+    }
+    resetPlannerWarm();
+  }
+
+  function unlockAuthUi() {
+    authLocked = false;
+    setDialogControlsLocked(false);
+    syncLauncher();
+  }
+
+  function showLoginRequiredNotice() {
+    showApplyNotice(LOGIN_REQUIRED_MESSAGE, true);
+  }
+
+  async function abortApplyForLogout() {
+    let state = applyState;
+    if (!state?.active && !applyRunning && !isApplyingLock) {
+      try {
+        const stored = await chrome.storage.local.get(APPLY_STORAGE_KEY);
+        if (stored?.[APPLY_STORAGE_KEY]?.active) state = stored[APPLY_STORAGE_KEY];
+      } catch { /* optional */ }
+    }
+    const active = Boolean(state?.active || applyRunning || isApplyingLock);
+    applySessionLost = true;
+    applyRunning = false;
+    stopApplyHeartbeat();
+    showApplyOverlay(false);
+    if (!active) return false;
+    const failed = {
+      ...(state || {}),
+      active: false,
+      status: 'failed',
+      message: LOGIN_REQUIRED_MESSAGE,
+      updatedAt: Date.now(),
+    };
+    applyState = failed;
+    try {
+      await chrome.storage.local.set({
+        [APPLY_STORAGE_KEY]: failed,
+        [APPLY_NOTICE_KEY]: { message: LOGIN_REQUIRED_MESSAGE, error: true, at: Date.now() },
+      });
+    } catch { /* optional */ }
+    showLoginRequiredNotice();
+    return true;
+  }
+
+  async function handleLoggedOut(reason = 'logged-out', { announce = true } = {}) {
+    const wasLoggedIn = lastReportedAuth === true || Boolean(previousToken && previousToken !== 'false');
+    const staleToken = readAuthToken();
+    if (staleToken) rejectedToken = staleToken;
+    lastReportedAuth = false;
+    writeAuthState(false, reason);
+    clearAmisCache();
+    sendEmptyCredentials();
+    const hadApply = await abortApplyForLogout();
+    lockAuthUi();
+    if (announce || wasLoggedIn || hadApply) showLoginRequiredNotice();
+  }
+
+  async function handleLoggedIn({ switchedAccount = false } = {}) {
+    lastReportedAuth = true;
+    rejectedToken = null;
+    previousToken = readAuthToken();
+    applySessionLost = false;
+    authLocked = false;
+    writeAuthState(true, 'token');
+    if (switchedAccount) {
+      clearAmisCache();
+      resetPlannerWarm();
+      // Never reuse the previous account's class cache or instructor names.
+      sendEmptyCredentials();
+    }
+    const existingNotice = root.querySelector?.('[data-gradesim-apply-notice]');
+    if (existingNotice?.textContent === LOGIN_REQUIRED_MESSAGE) {
+      if (applyNoticeTimer) clearTimeout(applyNoticeTimer);
+      applyNoticeTimer = null;
+      dismissApplyNotice(existingNotice);
+    }
+    unlockAuthUi();
+    void warmPlannerDialog();
+    const token = readAuthToken();
+    if (token && token !== 'false') {
+      // A login is a new AMIS session: refresh only if this term has no cache.
+      void autoRefreshClassesOnLoad();
+    }
+  }
+
+  function waitUntil(check, {
+    timeout = 30000, interval = FAST_POLL, description = 'AMIS page', abort = null,
+  } = {}) {
     return new Promise((resolve, reject) => {
       let observer = null;
       let pollTimer = null;
@@ -411,8 +662,22 @@
         else resolve(value);
       };
       const poll = () => {
+        if (applyRunning) {
+          try { checkApplySession(); } catch (error) { finish(error); return; }
+        }
+        if (abort) {
+          let reason = null;
+          try { reason = abort(); } catch (error) { finish(error); return; }
+          if (reason) {
+            finish(new Error(typeof reason === 'string' ? reason : LOGIN_REQUIRED_MESSAGE));
+            return;
+          }
+        }
         let result;
-        try { result = check(); } catch { result = null; }
+        try { result = check(); } catch (error) {
+          if (error?.message === LOGIN_REQUIRED_MESSAGE) { finish(error); return; }
+          result = null;
+        }
         if (result) finish(null, result);
       };
       if (typeof globalThis.MutationObserver === 'function' && document.documentElement) {
@@ -499,7 +764,7 @@
 
   const looksLikeCourseEntry = el => {
     const text = normalizeText(el?.textContent);
-    return /(?:^|\s)[A-Z][A-Z0-9&-]*(?:\s+[A-Z0-9&-]+)*\s+\d{1,3}[A-Z]?(?:\s|$)/.test(text);
+    return /(?:^|\s)[A-Z][A-Z0-9&-]*(?:\s+[A-Z0-9&-]+)*\s+\d{1,3}(?:\.\d{1,2})?[A-Z]?(?:\s|$)/.test(text);
   };
   const isDisabledControl = control => {
     let pointerEvents = control?.style?.pointerEvents;
@@ -1482,7 +1747,7 @@
 
   function enrollmentCourseIdentity(row) {
     const text = enrollmentRowText(row);
-    const course = text.match(/\b[A-Z][A-Z0-9&-]*(?:\s+[A-Z0-9&-]+)*\s+\d{1,3}[A-Z]?\b/)?.[0] || '';
+    const course = text.match(/\b[A-Z][A-Z0-9&-]*(?:\s+[A-Z0-9&-]+)*\s+\d{1,3}(?:\.\d{1,2})?[A-Z]?\b/)?.[0] || '';
     const selected = [...(row?.querySelectorAll?.('select') || [])].map(select => {
       const option = select.selectedOptions?.[0] || select.options?.[select.selectedIndex];
       return normalizeText(option?.textContent || select.value || '');
@@ -1680,6 +1945,10 @@
 
   async function startApplySchedule(rawState) {
     if (applyRunning) return { ok: false, error: 'Schedule application is already running.' };
+    if (!amisLoggedIn()) {
+      await handleLoggedOut('apply-start-logged-out', { announce: true });
+      return { ok: false, error: LOGIN_REQUIRED_MESSAGE, loggedOut: true };
+    }
     const courses = normalizePlannedCourses(rawState?.courses);
     if (!courses.length) return { ok: false, error: 'The planner has no selected courses to apply.' };
     const state = {
@@ -1705,7 +1974,15 @@
 
   async function runApplySchedule(state) {
     if (applyRunning) return;
+    if (!amisLoggedIn()) {
+      applyState = state;
+      await handleLoggedOut('apply-login-required', { announce: true });
+      if (applyState?.active || state?.active) await failApplySchedule(new Error(LOGIN_REQUIRED_MESSAGE), state);
+      return;
+    }
+    applyState = state;
     applyRunning = true;
+    applySessionLost = false;
     startApplyHeartbeat();
     let progress = state;
     showApplyOverlay(true, WAIT_MESSAGE);
@@ -1714,6 +1991,7 @@
         enlistmentStateReady() &&
         document.querySelector?.('button'), {
         timeout: 90000, description: 'the AMIS enrollment controls',
+        abort: () => (!amisLoggedIn() || applySessionLost ? LOGIN_REQUIRED_MESSAGE : null),
       });
       const latest = (await chrome.storage.local.get(APPLY_STORAGE_KEY))[APPLY_STORAGE_KEY] || state;
       progress = latest;
@@ -1755,7 +2033,14 @@
       await addPlannedCourses(latest);
       await completeApplySchedule(latest);
     } catch (error) {
-      await failApplySchedule(error, progress);
+      if (applySessionLost || !amisLoggedIn()) {
+        // The session ended mid-apply. Never leave the wait overlay up on the
+        // AMIS login page or keep the planner heartbeat locked.
+        await handleLoggedOut('apply-session-lost', { announce: true });
+        if (applyState?.active) await failApplySchedule(new Error(LOGIN_REQUIRED_MESSAGE), progress);
+      } else {
+        await failApplySchedule(error, progress);
+      }
     }
   }
 
@@ -1764,6 +2049,18 @@
       .get([APPLY_STORAGE_KEY, APPLY_NOTICE_KEY, 'amisApplyHeartbeat'])
       .catch(() => ({}));
     const state = stored?.[APPLY_STORAGE_KEY];
+    if (!amisLoggedIn()) {
+      // A logged-out AMIS page is the login screen, never an enrollment page.
+      // Abort any pending apply instead of starting the 90-second wait overlay
+      // over the login controls.
+      if (state?.active) {
+        applyState = state;
+        await handleLoggedOut('resume-logged-out', { announce: true });
+      } else {
+        lockAuthUi();
+      }
+      return;
+    }
     const stamp = Math.max(
       Number(state?.heartbeatAt) || 0,
       Number(state?.updatedAt) || 0,
@@ -1788,6 +2085,7 @@
       return;
     }
     if (state?.active && location.origin === AMIS_ORIGIN && /^\/student\/enrollment\/?$/.test(location.pathname)) {
+      applyState = state;
       showApplyOverlay(true, WAIT_MESSAGE);
       void runApplySchedule(state);
     } else if (stored?.[APPLY_NOTICE_KEY]?.message) {
@@ -1815,9 +2113,21 @@
 
   chrome.storage.onChanged?.addListener((changes, areaName) => {
     if (areaName !== 'local') return;
+    if (changes[AUTH_STORAGE_KEY]) {
+      const nextLoggedIn = changes[AUTH_STORAGE_KEY].newValue?.loggedIn;
+      if (nextLoggedIn === false && lastReportedAuth !== false) {
+        void handleLoggedOut('storage-logout', { announce: true });
+      } else if (nextLoggedIn === true && lastReportedAuth === false) {
+        void handleLoggedIn();
+      }
+    }
     if (changes[APPLY_STORAGE_KEY]) {
       applyState = changes[APPLY_STORAGE_KEY].newValue || null;
-      const active = Boolean(applyState?.active);
+      if (applyState?.active && !amisLoggedIn()) {
+        void handleLoggedOut('apply-storage-logout', { announce: true });
+        return;
+      }
+      const active = Boolean(applyState?.active) && amisLoggedIn();
       showApplyOverlay(active, applyState?.message || WAIT_MESSAGE);
       if (!active && applyState?.status === 'failed' && applyState.message) showApplyNotice(applyState.message, true);
     }
@@ -1825,30 +2135,47 @@
       const notice = changes[APPLY_NOTICE_KEY].newValue;
       showApplyNotice(notice.message, notice.error);
     }
+    if (changes.enlisted || changes.selectedProgram || changes[LAST_TAB_KEY]) {
+      plannerDialogController?.updatePrewarmedStorage?.({
+        enlisted: changes.enlisted ? (changes.enlisted.newValue || {}) : undefined,
+        selectedProgram: changes.selectedProgram ? changes.selectedProgram.newValue : undefined,
+        activeTab: changes[LAST_TAB_KEY]
+          ? (changes[LAST_TAB_KEY].newValue === 'room-tba' ? 'room-tba' : 'gradesim')
+          : undefined,
+      });
+    }
   });
 
-  setInterval(() => {
-    const token = localStorage.getItem('auth._token.local');
-    if (token !== previousToken) {
+  function syncAmisAuthFromToken() {
+    const token = readAuthToken();
+    const loggedIn = Boolean(token) && token !== rejectedToken && !amisLoginPageVisible();
+    const tokenChanged = token !== previousToken;
+    const authChanged = loggedIn !== lastReportedAuth;
+    if (tokenChanged || authChanged) {
       const switchedAccount = Boolean(token && token !== 'false'
-        && previousToken && previousToken !== 'false');
+        && previousToken && previousToken !== 'false' && token !== previousToken);
+      const wasLoggedIn = lastReportedAuth === true || Boolean(previousToken && previousToken !== 'false');
       previousToken = token;
+      if (tokenChanged && token !== rejectedToken) rejectedToken = null;
       live = null;
-      if (token && token !== 'false') {
-        if (switchedAccount) {
-          // Never reuse the previous account's class cache or instructor names.
-          chrome.storage.local.remove(['amisInstructors', 'amisClassMeta', 'amisClassRefresh']);
-          try { chrome.runtime.sendMessage?.({ type: 'AMIS_CLASS_CREDENTIALS', token: '' })?.catch?.(() => {}); } catch { /* optional */ }
-        }
-        // A login is a new AMIS session: refresh only if this term has no cache.
-        void autoRefreshClassesOnLoad();
+      if (loggedIn) {
+        void handleLoggedIn({ switchedAccount });
       } else {
-        chrome.storage.local.remove(['amisInstructors', 'amisClassMeta', 'amisClassRefresh']);
-        try { chrome.runtime.sendMessage?.({ type: 'AMIS_CLASS_CREDENTIALS', token: '' })?.catch?.(() => {}); } catch { /* optional */ }
+        void handleLoggedOut(tokenChanged && wasLoggedIn ? 'token-cleared' : 'session-ended', {
+          announce: Boolean(wasLoggedIn || authChanged),
+        });
       }
     }
-    launcher.hidden = !token || token === 'false';
-  }, 2000);
+    syncLauncher();
+  }
+  setInterval(syncAmisAuthFromToken, 2000);
+  globalThis.addEventListener?.('storage', event => {
+    if (!event?.key || event.key === 'auth._token.local') syncAmisAuthFromToken();
+  });
+  globalThis.addEventListener?.('focus', syncAmisAuthFromToken);
+  document.addEventListener?.('visibilitychange', () => {
+    if (!document.hidden) syncAmisAuthFromToken();
+  });
 
   const validTerm = term => Number.isSafeInteger(Number(term)) && Number(term) >= 1000 && Number(term) <= 9999;
   const validProgram = program => typeof program === 'string' && /^[A-Z0-9-]{2,20}$/i.test(program.trim());
@@ -1896,44 +2223,118 @@
   const host = element('div');
   const root = host.attachShadow({ mode: 'closed' });
   const style = element('style');
-  style.textContent = `:host{all:initial;font:14px/1.5 system-ui;color:#292524}button,a{font:inherit}button{cursor:pointer}button:focus-visible,a:focus-visible{outline:3px solid #bd8618;outline-offset:3px}.launch{position:fixed;bottom:20px;right:20px;z-index:2147483646;border:0;border-radius:8px;padding:12px 18px;background:#7b1113;color:white;box-shadow:0 4px 14px #0003}dialog{position:fixed;inset:0;width:calc(100vw - 24px);height:calc(100dvh - 24px);max-width:none;max-height:none;margin:auto;padding:0;border:0;border-radius:8px;background:#faf9f6;color:#292524}dialog::backdrop{background:#0007}.panel{display:flex;flex-direction:column;height:100%}header{display:flex;align-items:center;gap:12px;padding:10px 16px;border-bottom:1px solid #d6d3d1}.brand{font-weight:700;margin-right:4px}.tabs{display:flex;gap:4px;margin-right:auto;background:#efede8;padding:3px;border-radius:8px}.tab{border:0;border-radius:6px;padding:5px 12px;background:transparent;color:#57534e;font-weight:500}.tab[aria-selected="true"]{background:white;color:#7b1113;font-weight:600;box-shadow:0 1px 2px #0001}header a{color:#7b1113}header .close{padding:6px 12px;border:1px solid #d6d3d1;border-radius:6px;background:white}.frames{flex:1;display:flex;min-height:0}iframe{width:100%;height:100%;flex:1;border:0;min-height:0}.status{margin:0;padding:6px 16px;font-size:12px;color:#57534e;border-bottom:1px solid #e7e5e4}[hidden]{display:none!important}@media(max-width:640px){header{gap:8px;flex-wrap:wrap}dialog{width:100vw;height:100dvh;border-radius:0}.tabs{order:3;width:100%;margin-right:0}.tab{flex:1}.brand{margin-right:auto}}`;
+  style.textContent = `:host{all:initial;font:14px/1.5 system-ui;color:#292524}button,a{font:inherit}button{cursor:pointer}button:focus-visible,a:focus-visible{outline:3px solid #bd8618;outline-offset:3px}.launch{position:fixed;bottom:20px;right:20px;z-index:2147483646;border:0;border-radius:8px;padding:12px 18px;background:#7b1113;color:white;box-shadow:0 4px 14px #0003}dialog{position:fixed;inset:0;width:calc(100vw - 24px);height:calc(100dvh - 24px);max-width:none;max-height:none;margin:auto;padding:0;border:0;border-radius:8px;background:#faf9f6;color:#292524}dialog::backdrop{background:#0007}.panel{display:flex;flex-direction:column;height:100%}header{display:flex;align-items:center;gap:12px;padding:10px 16px;border-bottom:1px solid #d6d3d1}.brand{font-weight:700;margin-right:4px}.tabs{display:flex;gap:4px;margin-right:auto;background:#efede8;padding:3px;border-radius:8px}.tab{border:0;border-radius:6px;padding:5px 12px;background:transparent;color:#57534e;font-weight:500}.tab[aria-selected="true"]{background:white;color:#7b1113;font-weight:600;box-shadow:0 1px 2px #0001}header a{color:#7b1113}header .close{padding:6px 12px;border:1px solid #d6d3d1;border-radius:6px;background:white}.stage{position:relative;flex:1;display:flex;min-height:0}.frames{flex:1;display:flex;min-height:0}iframe{width:100%;height:100%;flex:1;border:0;min-height:0}.planner-loader{position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;pointer-events:all;cursor:wait;background-color:rgba(123,17,19,.28);background-image:linear-gradient(to right,rgba(220,38,38,.5) 1px,transparent 1px),linear-gradient(to bottom,rgba(220,38,38,.5) 1px,transparent 1px);background-size:24px 24px}.planner-loader__card{display:flex;flex-direction:column;gap:8px;max-width:min(560px,calc(100% - 48px));padding:18px 24px;border:2px solid #dc2626;border-radius:10px;background:#7b1113;color:#fff;font:800 16px/1.4 system-ui,sans-serif;text-align:center;box-shadow:0 10px 30px #0007;letter-spacing:.02em}.planner-loader__tip{padding-top:8px;border-top:1px solid #ffffff40;font:600 13px/1.45 system-ui,sans-serif;color:#ffe4e6;letter-spacing:0}.planner-loader__timer{padding:6px 12px;border-radius:999px;background:#fff;color:#7b1113;font:700 13px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;box-shadow:0 2px 8px #0003}.status{margin:0;padding:6px 16px;font-size:12px;color:#57534e;border-bottom:1px solid #e7e5e4}[hidden]{display:none!important}@media(max-width:640px){header{gap:8px;flex-wrap:wrap}dialog{width:100vw;height:100dvh;border-radius:0}.tabs{order:3;width:100%;margin-right:0}.tab{flex:1}.brand{margin-right:auto}}`;
   root.append(style);
   const launcher = element('button', 'Open planner');
   launcher.className = 'launch';
-  launcher.hidden = !previousToken || previousToken === 'false';
   root.append(launcher);
   document.documentElement.append(host);
+  syncLauncher();
 
   let dialog;
-  launcher.addEventListener('click', async () => {
-    if (dialog) {
-      dialog.showModal();
-      return;
-    }
-    if (launcher.disabled) return;
-    launcher.disabled = true;
+  let plannerDialogController = null;
+  let plannerBootstrapPromise = null;
+  let plannerWarmPromise = null;
+  let plannerSessionGeneration = 0;
 
+  // Bootstrap AMIS's enlisted refs/program/active term before the user asks
+  // for the planner. The prewarmed dialog and its active iframe can then be
+  // shown synchronously on Open planner instead of flashing a loading screen.
+  async function loadPlannerBootstrap() {
     const stored = await chrome.storage.local.get(['enlisted', 'selectedProgram', LAST_TAB_KEY]).catch(() => ({}));
-    const enlisted = stored.enlisted || {};
-    let currentProgram = validProgram(stored.selectedProgram) ? stored.selectedProgram.trim().toUpperCase() : null;
-    const savedKeys = Object.keys(enlisted).map(Number).filter(validTerm);
-    let currentTerm = savedKeys.length ? Math.max(...savedKeys) : null;
+    const enlisted = stored?.enlisted || {};
+    const currentProgram = validProgram(stored?.selectedProgram) ? stored.selectedProgram.trim().toUpperCase() : null;
+    let detectedTerm = null;
     try {
       const schedule = await get('/scheduled-features/student_enlistment?role=student');
-      const detected = schedule.nextSchedule?.term_id || schedule.activeTerm?.term_id;
-      if (validTerm(detected)) currentTerm = Number(detected);
+      const detected = schedule?.nextSchedule?.term_id || schedule?.activeTerm?.term_id;
+      if (validTerm(detected)) detectedTerm = Number(detected);
     } catch { /* The planner can still open with its saved term. */ }
+    const savedKeys = Object.keys(enlisted).map(Number).filter(validTerm);
+    const currentTerm = detectedTerm ?? (savedKeys.length ? Math.max(...savedKeys) : null);
+    return {
+      stored, enlisted, currentProgram, currentTerm,
+      activeTab: stored?.[LAST_TAB_KEY] === 'room-tba' ? 'room-tba' : 'gradesim',
+    };
+  }
 
-    let activeTab = stored[LAST_TAB_KEY] === 'room-tba' ? 'room-tba' : 'gradesim';
+  function plannerBootstrap() {
+    if (!plannerBootstrapPromise) plannerBootstrapPromise = loadPlannerBootstrap();
+    return plannerBootstrapPromise;
+  }
+
+  function resetPlannerWarm() {
+    plannerSessionGeneration += 1;
+    plannerBootstrapPromise = null;
+    plannerWarmPromise = null;
+    const controller = plannerDialogController;
+    plannerDialogController = null;
+    controller?.destroy?.();
+    dialogControls = null;
+    dialogControlState.clear();
+  }
+
+  // Warm the planner as soon as AMIS reports a valid session. The dialog stays
+  // closed in the DOM while its active iframe boots, so Open planner only has
+  // to reveal the already-loaded view instead of mounting a loading frame.
+  function warmPlannerDialog() {
+    if (plannerDialogController) return Promise.resolve(plannerDialogController);
+    if (!amisLoggedIn() || authLocked) return Promise.resolve(null);
+    if (plannerWarmPromise) return plannerWarmPromise;
+    const generation = plannerSessionGeneration;
+    let promise;
+    promise = (async () => {
+      try {
+        const boot = await plannerBootstrap();
+        if (generation !== plannerSessionGeneration || authLocked || !amisLoggedIn()) return null;
+        if (plannerDialogController) return plannerDialogController;
+        const controller = createPlannerDialog(boot);
+        plannerDialogController = controller;
+        return controller;
+      } catch {
+        if (generation === plannerSessionGeneration) {
+          plannerBootstrapPromise = null;
+          if (plannerWarmPromise === promise) plannerWarmPromise = null;
+        }
+        return null;
+      }
+    })();
+    plannerWarmPromise = promise;
+    return promise;
+  }
+
+  function createPlannerDialog(boot) {
+    let enlisted = boot.enlisted || {};
+    let currentProgram = boot.currentProgram;
+    let currentTerm = boot.currentTerm;
+    let activeTab = boot.activeTab === 'room-tba' ? 'room-tba' : 'gradesim';
     let gradesimFrame = null;
     let roomTbaFrame = null;
     let gradesimReady = false;
     let roomTbaReady = false;
+    let roomTbaSettling = false;
+    let roomTbaLiveInPlace = false;
+    let roomTbaBusy = false;
+    let liveDeferred = false;
     let livePosted = 0;
     let pendingGradeSimTake = null;
     let pendingRoomTbaImport = null;
+    let opened = false;
+    let destroyed = false;
+    let loaderStarted = 0;
+    let loaderTimerId = null;
+    let loaderTipTimerId = null;
+    let loaderTipIndex = -1;
+    let loaderSettleTimer = null;
+    let roomTbaDragActive = false;
+    let roomTbaDragGuardUntil = 0;
+    let roomTbaLoaderGuardTimer = null;
     const sendLive = async () => {
-      if (!roomTbaReady || !roomTbaFrame?.contentWindow) return;
+      if (destroyed || !roomTbaReady || !roomTbaFrame?.contentWindow) return;
+      if (roomTbaBusy) {
+        liveDeferred = true;
+        return;
+      }
       let payload = live && String(live.term) === String(currentTerm) ? live : null;
       if (!payload) {
         try {
@@ -1944,14 +2345,29 @@
           }
         } catch { return; }
       }
-      if (!payload) return;
+      if (destroyed || !payload) return;
+      // The planner may have started generating while storage was being read.
+      // Defer rather than remounting under the active automation.
+      if (roomTbaBusy) {
+        liveDeferred = true;
+        return;
+      }
       // Switching tabs and the frame-ready event must not clone the class list
       // twice; one post per fetch is enough.
       if (payload.fetchedAt && livePosted === payload.fetchedAt) return;
       if (payload.fetchedAt) livePosted = payload.fetchedAt;
-      roomTbaFrame.contentWindow.postMessage({ type: 'ROOM_TBA_LIVE_CLASSES', term: payload.term, classes: payload.classes }, ROOM_TBA_ORIGIN);
+      const classes = typeof data?.roomTbaLiveRows === 'function'
+        ? data.roomTbaLiveRows(payload.classes, payload.term)
+        : payload.classes;
+      // Older Room TBA builds remount PlannerScreen when new live classes
+      // arrive (the visible washed-out/blank refresh in the recording). Cover
+      // that short remount with the red grid while the dialog is visible; the
+      // updated Room TBA build advertises liveInPlace and needs no hold.
+      if (!roomTbaLiveInPlace && dialogEl.open) settleLegacyRoomTba();
+      roomTbaFrame.contentWindow.postMessage({ type: 'ROOM_TBA_LIVE_CLASSES', term: payload.term, classes }, ROOM_TBA_ORIGIN);
     };
-    liveSender = () => { if (activeTab === 'room-tba') void sendLive(); };
+    const sendLiveFromStorage = () => { if (activeTab === 'room-tba') void sendLive(); };
+    liveSender = sendLiveFromStorage;
     let gradesimNewTabUrl = buildGradeSimUrl();
     let roomTbaNewTabUrl = buildRoomTbaUrl({
       term: currentTerm,
@@ -1959,8 +2375,9 @@
       program: currentProgram,
     });
 
-    dialog = element('dialog');
-    dialog.setAttribute('aria-label', 'GradeSim and Room TBA planner');
+    const dialogEl = element('dialog');
+    dialog = dialogEl;
+    dialogEl.setAttribute('aria-label', 'GradeSim and Room TBA planner');
     const panel = element('div');
     panel.className = 'panel';
     const header = element('header');
@@ -1991,7 +2408,7 @@
     const close = element('button', 'Close');
     close.className = 'close';
     close.type = 'button';
-    close.addEventListener('click', () => dialog.close());
+    close.addEventListener('click', () => dialogEl.close());
     header.append(brand, tablist, fallback, close);
 
     const status = element('p');
@@ -2000,6 +2417,118 @@
 
     const frames = element('div');
     frames.className = 'frames';
+    const stage = element('div');
+    stage.className = 'stage';
+    const loader = element('div');
+    loader.className = 'planner-loader';
+    loader.hidden = true;
+    loader.setAttribute('data-gradesim-planner-loader', 'true');
+    loader.setAttribute('role', 'status');
+    loader.setAttribute('aria-live', 'polite');
+    const loaderCard = element('div');
+    loaderCard.className = 'planner-loader__card';
+    loaderCard.setAttribute('data-gradesim-planner-loader-card', 'true');
+    const loaderMessage = element('div', 'Loading classes, please wait');
+    loaderMessage.className = 'planner-loader__message';
+    loaderMessage.setAttribute('data-gradesim-planner-loader-message', 'true');
+    const loaderTip = element('div');
+    loaderTip.className = 'planner-loader__tip';
+    loaderTip.setAttribute('data-gradesim-planner-loader-tip', 'true');
+    loaderCard.append(loaderMessage, loaderTip);
+    const loaderClock = element('div', '⏱ 0.0s');
+    loaderClock.className = 'planner-loader__timer';
+    loaderClock.setAttribute('data-gradesim-planner-loader-timer', 'true');
+    loader.append(loaderCard, loaderClock);
+    stage.append(frames, loader);
+
+    function nextLoaderTip() {
+      if (!AMIS_TIPS.length) return '';
+      if (AMIS_TIPS.length === 1) return AMIS_TIPS[0];
+      let index = Math.floor(Math.random() * AMIS_TIPS.length);
+      if (index === loaderTipIndex) index = (index + 1) % AMIS_TIPS.length;
+      loaderTipIndex = index;
+      return AMIS_TIPS[index];
+    }
+
+    function clearRoomTbaLoaderGuardTimer() {
+      if (roomTbaLoaderGuardTimer) globalThis.clearTimeout?.(roomTbaLoaderGuardTimer);
+      roomTbaLoaderGuardTimer = null;
+    }
+
+    function armRoomTbaLoaderGuardTimer() {
+      clearRoomTbaLoaderGuardTimer();
+      const remaining = roomTbaDragGuardUntil - Date.now();
+      if (remaining <= 0) return;
+      roomTbaLoaderGuardTimer = setTimeout(() => {
+        roomTbaLoaderGuardTimer = null;
+        syncPlannerLoader();
+      }, remaining);
+    }
+
+    // Lab drag/hover/swap is a local optimistic edit. Never cover the Room TBA
+    // frame with the red-grid loader while a drag is active or during the
+    // short post-drop cooldown, even if a background frame load races in.
+    function roomTbaLoaderSuppressed() {
+      return activeTab === 'room-tba'
+        && (roomTbaDragActive || Date.now() < roomTbaDragGuardUntil);
+    }
+
+    function showPlannerLoader() {
+      if (roomTbaLoaderSuppressed()) return;
+      if (!loader.hidden) return;
+      loaderStarted = Date.now();
+      loader.hidden = false;
+      loaderClock.textContent = '⏱ 0.0s';
+      loaderTip.textContent = `AMIS tip: ${nextLoaderTip()}`;
+      if (loaderTimerId) globalThis.clearInterval?.(loaderTimerId);
+      loaderTimerId = setInterval(() => {
+        const elapsed = Date.now() - loaderStarted;
+        loaderClock.textContent = `⏱ ${(elapsed / 1000).toFixed(1)}s`;
+      }, 100);
+      if (loaderTipTimerId) globalThis.clearInterval?.(loaderTipTimerId);
+      loaderTipTimerId = setInterval(() => {
+        loaderTip.textContent = `AMIS tip: ${nextLoaderTip()}`;
+      }, 2000);
+    }
+
+    function hidePlannerLoader() {
+      if (loaderTimerId) globalThis.clearInterval?.(loaderTimerId);
+      if (loaderTipTimerId) globalThis.clearInterval?.(loaderTipTimerId);
+      loaderTimerId = null;
+      loaderTipTimerId = null;
+      loader.hidden = true;
+    }
+
+    function activeTabReady() {
+      return activeTab === 'room-tba'
+        ? roomTbaReady && !roomTbaSettling
+        : gradesimReady;
+    }
+
+    function syncPlannerLoader() {
+      const visible = opened && !destroyed && dialogEl.open && !activeTabReady()
+        && !roomTbaLoaderSuppressed();
+      if (visible) showPlannerLoader();
+      else hidePlannerLoader();
+    }
+
+    function clearLegacyRoomTbaSettle() {
+      if (loaderSettleTimer) globalThis.clearTimeout?.(loaderSettleTimer);
+      loaderSettleTimer = null;
+    }
+
+    function settleLegacyRoomTba(delay = 550) {
+      roomTbaSettling = true;
+      clearLegacyRoomTbaSettle();
+      if (activeTab === 'room-tba') status.textContent = statusFor('room-tba');
+      syncPlannerLoader();
+      loaderSettleTimer = setTimeout(() => {
+        loaderSettleTimer = null;
+        roomTbaSettling = false;
+        if (activeTab === 'room-tba') status.textContent = statusFor('room-tba');
+        syncPlannerLoader();
+      }, delay);
+    }
 
     function statusFor(tab) {
       if (tab === 'gradesim') {
@@ -2007,7 +2536,7 @@
           ? 'Course planner ready. Your grades and plan stay in your browser.'
           : 'Loading course planner. If it doesn’t appear, open it in a new tab.';
       }
-      return roomTbaReady
+      return roomTbaReady && !roomTbaSettling
         ? 'Your plan is saved on this device. AMIS enlistment stays under your control.'
         : 'Loading class schedule. If it doesn’t appear, open it in a new tab.';
     }
@@ -2019,6 +2548,12 @@
       gradesimFrame.referrerPolicy = 'no-referrer';
       gradesimFrame.src = buildGradeSimUrl({ take: handoff?.codes, term: handoff?.term, embedded: true });
       gradesimNewTabUrl = buildGradeSimUrl({ take: handoff?.codes, term: handoff?.term, embedded: false });
+      gradesimFrame.addEventListener('load', () => {
+        if (destroyed) return;
+        gradesimReady = false;
+        if (activeTab === 'gradesim') status.textContent = statusFor('gradesim');
+        syncPlannerLoader();
+      });
       frames.append(gradesimFrame);
     }
 
@@ -2032,6 +2567,18 @@
       roomTbaFrame.referrerPolicy = 'no-referrer';
       roomTbaFrame.src = buildRoomTbaUrl({ term, refs, program, embedded: true });
       roomTbaNewTabUrl = buildRoomTbaUrl({ term, refs, program, embedded: false });
+      roomTbaFrame.addEventListener('load', () => {
+        if (destroyed) return;
+        roomTbaReady = false;
+        roomTbaSettling = false;
+        roomTbaLiveInPlace = false;
+        roomTbaBusy = false;
+        liveDeferred = false;
+        livePosted = 0;
+        clearLegacyRoomTbaSettle();
+        if (activeTab === 'room-tba') status.textContent = statusFor('room-tba');
+        syncPlannerLoader();
+      });
       frames.append(roomTbaFrame);
     }
 
@@ -2050,6 +2597,7 @@
       if (roomTbaFrame) roomTbaFrame.hidden = isGradeSim;
       fallback.href = isGradeSim ? gradesimNewTabUrl : roomTbaNewTabUrl;
       status.textContent = statusFor(activeTab);
+      syncPlannerLoader();
 
       if (persist) void chrome.storage.local.set({ [LAST_TAB_KEY]: activeTab }).catch(() => {});
       // Opening the Class schedule tab uses the cache. A full AMIS refresh on
@@ -2068,12 +2616,14 @@
     });
 
     const onMessage = event => {
+      if (destroyed) return;
       const payload = event.data;
       if (!payload || typeof payload !== 'object') return;
       if (event.origin === GRADESIM_ORIGIN && gradesimFrame && event.source === gradesimFrame.contentWindow) {
         if (payload.type === 'GRADESIM_PLANNER_READY') {
           gradesimReady = true;
           if (activeTab === 'gradesim') status.textContent = statusFor('gradesim');
+          syncPlannerLoader();
           if (pendingGradeSimTake && gradesimFrame.contentWindow) {
             gradesimFrame.contentWindow.postMessage({ type: 'GRADESIM_TAKE_COURSES', ...pendingGradeSimTake }, GRADESIM_ORIGIN);
             pendingGradeSimTake = null;
@@ -2081,7 +2631,7 @@
           return;
         }
         if (payload.type === 'GRADESIM_PLANNER_CLOSE') {
-          dialog.close();
+          dialogEl.close();
           return;
         }
         if (payload.type === 'GRADESIM_OPEN_ROOM_TBA') {
@@ -2108,9 +2658,68 @@
       }
 
       if (event.origin === ROOM_TBA_ORIGIN && roomTbaFrame && event.source === roomTbaFrame.contentWindow) {
+        if (payload.type === 'ROOM_TBA_LOCAL_SWAP_ACTIVITY') {
+          roomTbaDragActive = payload.active === true;
+          if (!roomTbaDragActive) {
+            const at = Number(payload.at);
+            const cooldown = Math.max(0, Number(payload.cooldownMs) || 0);
+            const base = Number.isFinite(at) && at > 0
+              ? Math.min(at, Date.now() + 5000)
+              : Date.now();
+            roomTbaDragGuardUntil = Math.max(
+              roomTbaDragGuardUntil,
+              base + Math.min(cooldown, 5000),
+            );
+            armRoomTbaLoaderGuardTimer();
+          }
+          syncPlannerLoader();
+          return;
+        }
+        if (payload.type === 'ROOM_TBA_PLANNER_BUSY') {
+          roomTbaBusy = payload.busy === true;
+          if (!roomTbaBusy && roomTbaReady && liveDeferred) {
+            liveDeferred = false;
+            void sendLive();
+          }
+          return;
+        }
+        if (payload.type === 'ROOM_TBA_REFRESH_LIVE_CLASSES') {
+          // The extension's content script asks for a fresh live overlay when
+          // Room TBA's DB-only mount raced ahead and marked a real alias stale.
+          if (roomTbaBusy) {
+            liveDeferred = true;
+            livePosted = 0;
+          } else if (roomTbaReady) {
+            livePosted = 0;
+            void sendLive();
+          }
+          return;
+        }
         if (payload.type === 'ROOM_TBA_PLANNER_READY') {
           roomTbaReady = true;
-          sendLive();
+          roomTbaLiveInPlace = payload.liveInPlace === true;
+          // A planner reload (Undo/Redo, reconcile, alias migration) creates
+          // a fresh Room TBA module state, so the cached live rows must be
+          // posted again even though fetchedAt did not change.
+          roomTbaBusy = false;
+          liveDeferred = false;
+          livePosted = 0;
+          const livePost = sendLive();
+          if (!roomTbaLiveInPlace) {
+            // Legacy Room TBA remounts its PlannerScreen when live rows arrive;
+            // hold the red-grid loader through the post + transition so the
+            // washed-out/blank refresh is never shown.
+            roomTbaSettling = true;
+            clearLegacyRoomTbaSettle();
+            syncPlannerLoader();
+            Promise.resolve(livePost).catch(() => {}).then(() => {
+              if (!destroyed && roomTbaReady && !roomTbaLiveInPlace) settleLegacyRoomTba();
+            });
+          } else {
+            roomTbaSettling = false;
+            clearLegacyRoomTbaSettle();
+            syncPlannerLoader();
+          }
           if (activeTab === 'room-tba') status.textContent = statusFor('room-tba');
           if (pendingRoomTbaImport && roomTbaFrame.contentWindow) {
             roomTbaFrame.contentWindow.postMessage({ type: 'ROOM_TBA_IMPORT_PLAN', ...pendingRoomTbaImport }, ROOM_TBA_ORIGIN);
@@ -2120,6 +2729,14 @@
         }
         if (payload.type === 'ROOM_TBA_APPLY_AMIS') {
           const target = payload.payload;
+          if (!amisLoggedIn()) {
+            void chrome.storage.local.set({
+              [APPLY_STORAGE_KEY]: { ...(target || {}), active: false, status: 'failed', message: LOGIN_REQUIRED_MESSAGE, updatedAt: Date.now() },
+              [APPLY_NOTICE_KEY]: { message: LOGIN_REQUIRED_MESSAGE, error: true, at: Date.now() },
+            });
+            void handleLoggedOut('apply-request-logged-out', { announce: true });
+            return;
+          }
           const courses = normalizePlannedCourses(target?.courses);
           if (!courses.length) {
             showApplyNotice('The planner has no selected courses to apply.', true);
@@ -2139,6 +2756,9 @@
                 [APPLY_STORAGE_KEY]: { ...state, active: false, status: 'failed', message: error },
                 [APPLY_NOTICE_KEY]: { message: error, error: true, at: Date.now() },
               });
+              if (result?.loggedOut || error === LOGIN_REQUIRED_MESSAGE) {
+                void handleLoggedOut('apply-rejected-logged-out', { announce: true });
+              }
             }
           }).catch(() => {
             const error = 'Could not reach the GradeSim extension background. Your planner schedule is unchanged.';
@@ -2150,7 +2770,7 @@
           return;
         }
         if (payload.type === 'ROOM_TBA_PLANNER_CLOSE') {
-          dialog.close();
+          dialogEl.close();
           return;
         }
         if (payload.type === 'ROOM_TBA_OPEN_GRADESIM') {
@@ -2173,18 +2793,152 @@
     };
 
     window.addEventListener('message', onMessage);
-      dialog.addEventListener('close', () => { liveSender = null; launcher.focus(); });
-    dialogControls = [tabGradeSim, tabRoomTba, fallback, close];
+    dialogEl.addEventListener('close', () => {
+      if (destroyed) return;
+      hidePlannerLoader();
+      liveSender = null;
+      launcher.focus?.();
+    });
+    const controls = [tabGradeSim, tabRoomTba, fallback, close];
+    dialogControls = controls;
     if (isApplyingLock) showApplyOverlay(true, applyState?.message || WAIT_MESSAGE);
-    panel.append(header, status, frames);
-    dialog.append(panel);
-    root.append(dialog);
+    panel.append(header, status, stage);
+    dialogEl.append(panel);
+    root.append(dialogEl);
     setActiveTab(activeTab, { persist: false });
-    dialog.showModal();
-    launcher.disabled = false;
     if (validTerm(currentTerm)) void sendLive();
+
+    function reloadPrewarmedRoomTba() {
+      const refs = validTerm(currentTerm) && enlisted[currentTerm]?.length ? enlisted[currentTerm] : null;
+      roomTbaNewTabUrl = buildRoomTbaUrl({ term: currentTerm, refs, program: currentProgram, embedded: false });
+      if (activeTab === 'room-tba') fallback.href = roomTbaNewTabUrl;
+      if (!roomTbaFrame) return;
+      // AMIS's background refresh can finish after the prewarm started but
+      // before the user clicks Open planner. Reload the still-hidden frame so
+      // it imports the freshly stored enlisted refs instead of stale ones.
+      roomTbaReady = false;
+      roomTbaSettling = false;
+      roomTbaLiveInPlace = false;
+      roomTbaBusy = false;
+      liveDeferred = false;
+      livePosted = 0;
+      pendingRoomTbaImport = null;
+      clearLegacyRoomTbaSettle();
+      roomTbaFrame.src = buildRoomTbaUrl({ term: currentTerm, refs, program: currentProgram, embedded: true });
+      if (activeTab === 'room-tba') status.textContent = statusFor('room-tba');
+      syncPlannerLoader();
+    }
+
+    const controller = {
+      show() {
+        if (destroyed) return;
+        opened = true;
+        if (!dialogEl.open) dialogEl.showModal();
+        liveSender = sendLiveFromStorage;
+        status.textContent = statusFor(activeTab);
+        syncPlannerLoader();
+        if (activeTab === 'room-tba' && validTerm(currentTerm)) void sendLive();
+      },
+      updatePrewarmedStorage(changes) {
+        if (destroyed || opened) return;
+        let reload = false;
+        if (changes?.enlisted !== undefined) {
+          const nextEnlisted = changes.enlisted && typeof changes.enlisted === 'object' ? changes.enlisted : {};
+          if (JSON.stringify(nextEnlisted) !== JSON.stringify(enlisted)) {
+            enlisted = nextEnlisted;
+            reload = true;
+          }
+        }
+        if (changes?.selectedProgram !== undefined) {
+          const nextProgram = validProgram(changes.selectedProgram)
+            ? changes.selectedProgram.trim().toUpperCase()
+            : null;
+          if (nextProgram !== currentProgram) {
+            currentProgram = nextProgram;
+            reload = true;
+          }
+        }
+        if (reload && validTerm(currentTerm)) reloadPrewarmedRoomTba();
+        if (changes?.activeTab !== undefined && changes.activeTab !== activeTab) {
+          setActiveTab(changes.activeTab, { persist: false });
+        }
+      },
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        hidePlannerLoader();
+        clearLegacyRoomTbaSettle();
+        clearRoomTbaLoaderGuardTimer();
+        roomTbaSettling = false;
+        roomTbaDragActive = false;
+        window.removeEventListener?.('message', onMessage);
+        if (dialogEl.open) {
+          try { dialogEl.close(); } catch { /* optional */ }
+        }
+        dialogEl.remove?.();
+        if (dialog === dialogEl) dialog = null;
+        if (liveSender === sendLiveFromStorage) liveSender = null;
+        if (dialogControls === controls) dialogControls = null;
+      },
+    };
+    return controller;
+  }
+
+  launcher.addEventListener('click', async () => {
+    if (!amisLoggedIn()) {
+      void handleLoggedOut('launcher-logged-out', { announce: true });
+      return;
+    }
+    if (plannerDialogController) {
+      plannerDialogController.show();
+      return;
+    }
+    if (launcher.disabled) return;
+    launcherBusy = true;
+    syncLauncher();
+    try {
+      let controller = await warmPlannerDialog();
+      if (!amisLoggedIn() || authLocked) {
+        void handleLoggedOut('launcher-session-ended', { announce: true });
+        return;
+      }
+      if (!controller) controller = await warmPlannerDialog();
+      if (controller) controller.show();
+    } finally {
+      launcherBusy = false;
+      syncLauncher();
+    }
   });
 
-  void resumeApplySchedule();
-  void autoRefreshClassesOnLoad();
+  async function initAmisAuthState() {
+    let stored = {};
+    try { stored = await chrome.storage.local.get([AUTH_STORAGE_KEY, APPLY_STORAGE_KEY]) || {}; } catch { /* optional */ }
+    previousToken = readAuthToken();
+    const loggedIn = Boolean(previousToken) && previousToken !== rejectedToken && !amisLoginPageVisible();
+    if (loggedIn) {
+      lastReportedAuth = true;
+      authLocked = false;
+      writeAuthState(true, 'token');
+      unlockAuthUi();
+      void warmPlannerDialog();
+      const token = previousToken;
+      if (token && token !== 'false') {
+        // A login is a new AMIS session: refresh only if this term has no cache.
+        void autoRefreshClassesOnLoad();
+      }
+      return;
+    }
+    const previousState = stored?.[AUTH_STORAGE_KEY];
+    const hadSession = previousState?.loggedIn === true;
+    const hadApply = Boolean(stored?.[APPLY_STORAGE_KEY]?.active);
+    lastReportedAuth = false;
+    writeAuthState(false, hadSession ? 'session-ended' : 'not-logged-in');
+    clearAmisCache();
+    sendEmptyCredentials();
+    if (hadApply) await abortApplyForLogout();
+    lockAuthUi();
+    if (hadSession || hadApply) showLoginRequiredNotice();
+  }
+
+  void initAmisAuthState().catch(() => {}).then(() => resumeApplySchedule());
 })();

@@ -8,6 +8,8 @@
 const AMIS_ENROLLMENT_URL = 'https://amis.uplb.edu.ph/student/enrollment';
 const APPLY_STATE_KEY = 'amisApplySchedule';
 const APPLY_NOTICE_KEY = 'amisApplyNotice';
+const AMIS_AUTH_STATE_KEY = 'amisAuthState';
+const LOGIN_REQUIRED_MESSAGE = 'Log in first before using the planner';
 const APPLY_ALLOWED_ORIGINS = new Set(['https://amis.uplb.edu.ph', 'https://room-tba.uplb.tools']);
 const normalizeCourseText = value => String(value || '').trim().replace(/\s+/g, ' ').toUpperCase();
 
@@ -58,6 +60,14 @@ function cleanAmisCredentials(value) {
   return { token, sessionId, at: Date.now() };
 }
 
+async function setAmisAuthState(loggedIn, reason = 'token') {
+  try {
+    await chrome.storage.local.set({
+      [AMIS_AUTH_STATE_KEY]: { loggedIn: Boolean(loggedIn), checkedAt: Date.now(), reason },
+    });
+  } catch { /* optional */ }
+}
+
 function setAmisSession(next) {
   const previous = amisSession;
   const changed = Boolean(next?.token) !== Boolean(previous?.token) || Boolean(next && previous && next.token !== previous.token);
@@ -66,6 +76,7 @@ function setAmisSession(next) {
     try { amisRefresh?.controller.abort(AMIS_REPLACED_ERROR); } catch { /* optional */ }
   }
   amisSession = next;
+  void setAmisAuthState(Boolean(next), next ? 'token' : 'logged-out');
 }
 
 async function setAmisRefreshStatus(value) {
@@ -128,7 +139,8 @@ async function fetchAmisClassPage(term, page, credentials, outerSignal, pageSize
   if (response.status === 401 || response.status === 403) {
     amisSession = null;
     amisSessionVersion += 1;
-    throw new Error('Log in to AMIS, then try again.');
+    void setAmisAuthState(false, 'unauthorized');
+    throw new Error(LOGIN_REQUIRED_MESSAGE);
   }
   if (!response.ok) {
     const error = new Error('AMIS couldn’t load the classes. Try again.');
@@ -403,9 +415,40 @@ function sanitizeApplyPayload(payload) {
   };
 }
 
+async function amisApplyAuthCheck(sender, senderOrigin) {
+  if (senderOrigin === AMIS_ORIGIN && sender.tab?.id != null) {
+    try {
+      const reply = await chrome.tabs.sendMessage(sender.tab.id, { type: 'AMIS_CLASS_CREDENTIALS' });
+      const found = cleanAmisCredentials(reply);
+      if (reply?.ok && found) {
+        setAmisSession(found);
+        return { ok: true };
+      }
+      if (reply && reply.ok === false) return { ok: false, error: LOGIN_REQUIRED_MESSAGE, loggedOut: true };
+    } catch { /* fall through to the stored state below */ }
+    return { ok: false, error: LOGIN_REQUIRED_MESSAGE, loggedOut: true };
+  }
+  try {
+    const stored = await chrome.storage.local.get(AMIS_AUTH_STATE_KEY);
+    if (stored?.[AMIS_AUTH_STATE_KEY]?.loggedIn === false) {
+      return { ok: false, error: LOGIN_REQUIRED_MESSAGE, loggedOut: true };
+    }
+  } catch { /* optional */ }
+  return { ok: true };
+}
+
 async function openEnrollmentForApply(payload, sender) {
   if (!sender.url || !APPLY_ALLOWED_ORIGINS.has(new URL(sender.url).origin)) {
     return { ok: false, error: 'Schedule application request was not from an approved planner page.' };
+  }
+  const senderOrigin = new URL(sender.url).origin;
+  const auth = await amisApplyAuthCheck(sender, senderOrigin);
+  if (!auth.ok) {
+    if (auth.loggedOut) {
+      setAmisSession(null);
+      void setAmisAuthState(false, 'apply-logged-out');
+    }
+    return { ok: false, error: auth.error || LOGIN_REQUIRED_MESSAGE, loggedOut: Boolean(auth.loggedOut) };
   }
   const state = sanitizeApplyPayload(payload);
   if (!state) return { ok: false, error: 'The planner schedule is empty or has invalid course selections.' };

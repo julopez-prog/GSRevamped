@@ -6,8 +6,11 @@
   const DONE_MESSAGE = 'New schedule application done.';
   let cache = null;
   let cacheReady = null;
+  let cacheLoaded = false;
   let applyState = null;
   let applyNotice = null;
+  let amisAuthState = null;
+  let loginNoticeShown = false;
   let classRefreshState = null;
   // Refresh buttons waiting for the background class fetch to finish. The
   // request returns immediately when a cache exists; this keeps the status
@@ -40,9 +43,24 @@
   const connectViews = new Set();
   const disabledHostControls = new Map();
   let scheduled = false;
-  let posted = 0;
+  let livePostKey = '';
+  let livePostDoneKey = '';
+  let livePostNode = null;
+  let livePostTries = 0;
+  let livePostTimer = null;
+  let sentParentBusy = null;
+  let pendingUnitReconcile = false;
+  let reconcileNeedsFreshCache = false;
+  let lastObservedPlanRaw = null;
+  let lastObservedTermKey = '';
+  let liveRefreshWindowStart = 0;
+  let liveRefreshAttempts = 0;
   const PLAN_KEY = 'room-tba-planner';
+  const RELOAD_GUARD_KEY = 'gradesimPlannerReloadGuard';
+  const RELOAD_GUARD_MS = 15000;
   const HISTORY_KEY = 'amisPlannerHistory';
+  const AUTH_STORAGE_KEY = 'amisAuthState';
+  const LOGIN_REQUIRED_MESSAGE = 'Log in first before using the planner';
   const CLASS_REFRESH_MIN_MS = 5000;
   const CUSTOM_KEY = '__custom__';
   const CUSTOM_SESSION_KEY = 'gradesimPlannerCustomSubjects';
@@ -138,9 +156,132 @@
     return false;
   }
 
+  // The AMIS content script reports whether its auth token still exists. A
+  // logged-out session must freeze the planner instead of letting Refresh,
+  // Create, Apply or host planner controls mutate a stale cache.
+  function loginRequired() {
+    return amisAuthState?.loggedIn === false;
+  }
+
+  function plannerLocked() {
+    return applyLocked() || loginRequired();
+  }
+
   const normalizeText = value => String(value || '').trim().replace(/\s+/g, ' ').toUpperCase();
+  // Digits and letters only, so "T1L" and "T-1L" compare equal. Room TBA's
+  // dashed live aliases (B-1C for AMIS B1C, CD1-1C for CD11C) squash back to
+  // the original section name for plan, search and Apply comparisons.
+  const squashed = value => normalizeText(value).replace(/[^A-Z0-9]/g, '');
   // "CHE 200 (2)" is the second enrollment of CHE 200; AMIS only knows CHE 200.
   const baseTextCode = value => normalizeText(value).replace(/\s*\(\d+\)$/, '').trim();
+
+  let roomTbaAliasSource = null;
+  let roomTbaAliasTerm = '';
+  let roomTbaAliasEntries = new Map();
+  let instructorIndexSource = null;
+  let instructorIndexMap = null;
+
+  function roomTbaTermKey(term = null) {
+    const cacheTerm = String(cache?.term ?? '').trim();
+    return String(term ?? '').trim() || cacheTerm;
+  }
+
+  function roomTbaAliasKey(term, courseCode, section) {
+    return `${String(term ?? '').trim()}|${normalizeText(courseCode)}|${squashed(section)}`;
+  }
+
+  // Map of term|course|squashed section -> dashed Room TBA live section for
+  // compact conjoined children such as ABE 52 B1C -> B-1C, DEVC 30 UV11R ->
+  // UV1-1R, or FBS 240 TBA1 -> TBA-1L. The map's non-enumerable `originals`
+  // maps an alias back to the real AMIS section for Apply/search. Cached per
+  // class-cache object so plan writes stay cheap.
+  function roomTbaAliasMap(term = null) {
+    const source = cache;
+    const cacheTerm = String(source?.term ?? '').trim();
+    const targetTerm = roomTbaTermKey(term);
+    if (!source || !Array.isArray(source.classes) || !source.classes.length) return new Map();
+    if (cacheTerm && targetTerm && cacheTerm !== targetTerm) return new Map();
+    if (roomTbaAliasSource !== source || roomTbaAliasTerm !== cacheTerm) {
+      roomTbaAliasSource = source;
+      roomTbaAliasTerm = cacheTerm;
+      roomTbaAliasEntries = typeof data?.roomTbaSectionAliases === 'function'
+        ? data.roomTbaSectionAliases(source.classes, source.term ?? term)
+        : new Map();
+    }
+    return roomTbaAliasEntries;
+  }
+
+  function roomTbaSectionTarget(courseCode, section, type = '', term = null) {
+    const code = normalizeText(courseCode);
+    const value = normalizeText(section);
+    if (!code || !value) return value;
+    const targetTerm = roomTbaTermKey(term);
+    const aliases = roomTbaAliasMap(targetTerm);
+    const lookupKey = roomTbaAliasKey(targetTerm, code, value);
+    const alias = aliases.get(lookupKey);
+    if (alias) return normalizeText(alias);
+    // A synthetic alias (TBA-1L) does not share the AMIS section's squash;
+    // recognize it through the inverse table and keep it unchanged.
+    if (aliases.originals?.has(lookupKey)) return value;
+    return value;
+  }
+
+  function roomTbaOriginalSectionName(courseCode, section, type = '', term = null) {
+    const code = normalizeText(courseCode);
+    const value = normalizeText(section);
+    if (!code || !value) return value;
+    const targetTerm = roomTbaTermKey(term);
+    const aliases = roomTbaAliasMap(targetTerm);
+    const original = aliases.originals?.get(roomTbaAliasKey(targetTerm, code, value));
+    return normalizeText(original || value);
+  }
+
+  function canonicalSectionKey(courseCode, section, term = null) {
+    return squashed(roomTbaOriginalSectionName(courseCode, section, '', term));
+  }
+
+  const normalizedSectionKey = (courseCode, section, type, term = null) =>
+    `${normalizeText(courseCode)}|${canonicalSectionKey(courseCode, section, term)}|${normalizeText(type || 'LEC')}`;
+
+  function effectiveSectionUnit(courseCode, section, type = '', term = null) {
+    const value = normalizeText(section);
+    if (normalizeText(type) === 'LEC') return value;
+    const target = roomTbaSectionTarget(courseCode, value, type, term);
+    const parent = sectionUnit(target);
+    if (parent && parent !== target) return parent;
+    return sectionUnit(value);
+  }
+
+  function roomTbaSectionName(courseCode, section, type = '', term = null) {
+    return normalizeText(roomTbaSectionTarget(courseCode, section, type, term));
+  }
+
+  // AMIS instructor names are cached by the raw section (B1C), while the
+  // planner DOM/plan may show Room TBA's dashed live alias (B-1C). Keep the
+  // direct lookup and fall back to a squashed index built once per cache.
+  function instructorNamesFor(term, course, section, type) {
+    if (!cache?.names) return undefined;
+    const direct = cache.names[data.key(term, course, section, type)];
+    if (direct?.length) return direct;
+    if (instructorIndexSource !== cache.names) {
+      instructorIndexSource = cache.names;
+      instructorIndexMap = new Map();
+      for (const rawKey of Object.keys(cache.names)) {
+        try {
+          const parsed = JSON.parse(rawKey);
+          if (!Array.isArray(parsed) || parsed.length < 4) continue;
+          const list = cache.names[rawKey];
+          if (!Array.isArray(list)) continue;
+          const lookupKey = `${normalizeText(parsed[0])}|${squashed(parsed[1])}|${squashed(parsed[2])}|${normalizeText(parsed[3] || 'LEC')}`;
+          if (!instructorIndexMap.has(lookupKey)) instructorIndexMap.set(lookupKey, list);
+        } catch { /* ignore non-JSON keys */ }
+      }
+    }
+    const original = roomTbaOriginalSectionName(course, section, type, term);
+    return instructorIndexMap.get(
+      `${normalizeText(term)}|${squashed(course)}|${squashed(original)}|${normalizeText(type || 'LEC')}`,
+    );
+  }
 
   // Layout helper: the planner script does not share the AMIS content script's
   // helpers, so visibility is defined here too.
@@ -181,18 +322,18 @@
   };
 
   function activeTermKey() {
-    const slot = document.querySelector('[data-amis-connect]');
+    const slot = document.querySelector?.('[data-amis-connect]');
     return String(slot?.dataset?.term || globalThis.localStorage?.getItem?.('active-term-id') || '');
   }
 
 
-  // Visible planner notifications. The planner's own toasts fade too quickly,
-  // so confirmations for add/remove/undo/redo are shown here, fully opaque.
+  // Visible planner notifications. They live in the top-right corner, fade in
+  // and fade out, and never keep the pointer from reaching the page. Errors
+  // (including the logged-out warning) use a solid red surface.
   let toastTimer = null;
-  let toastMessage = '';
-  function plannerToast(message, duration = 2800) {
-    if (!message || message === toastMessage) return;
-    toastMessage = message;
+  let toastHideTimer = null;
+  function plannerToast(message, duration = 2800, { error = false } = {}) {
+    if (!message) return;
     let node = document.getElementById?.('gradesim-planner-toast');
     if (!node) {
       node = document.createElement('div');
@@ -200,19 +341,41 @@
       node.setAttribute('role', 'status');
       node.setAttribute('aria-live', 'polite');
       if (node.style) {
-        node.style.cssText = 'position:fixed;left:16px;bottom:16px;z-index:2147483647;max-width:340px;padding:10px 14px;border-radius:8px;background:#7b1113;color:#fff;font:600 13px/1.45 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.4);opacity:1;pointer-events:none;';
+        node.style.cssText = 'position:fixed;top:16px;right:16px;z-index:2147483647;max-width:min(360px,calc(100vw - 32px));padding:10px 14px;border-radius:8px;border:1px solid #5c0c0e;background:#7b1113;color:#fff;font:700 13px/1.45 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.4);opacity:0;transform:translateY(-8px);transition:opacity .3s ease,transform .3s ease;pointer-events:none;';
       }
       try { (document.body || document.documentElement)?.append?.(node); } catch { /* notifications are optional */ }
     }
-    try { node.textContent = message; } catch { /* optional */ }
-    if (node.style) node.style.opacity = '1';
     try { clearTimeout(toastTimer); } catch { /* optional */ }
+    try { clearTimeout(toastHideTimer); } catch { /* optional */ }
+    try { node.textContent = message; } catch { /* optional */ }
+    try { node.setAttribute('role', error ? 'alert' : 'status'); } catch { /* optional */ }
+    if (node.style) {
+      node.style.background = error ? '#b91c1c' : '#7b1113';
+      node.style.borderColor = error ? '#7f1d1d' : '#5c0c0e';
+      node.style.opacity = '1';
+      node.style.transform = 'translateY(0)';
+    }
     try {
       toastTimer = setTimeout(() => {
-        if (node.style) node.style.opacity = '0';
-        toastMessage = '';
+        if (node.style) {
+          node.style.opacity = '0';
+          node.style.transform = 'translateY(-8px)';
+        }
+        try {
+          toastHideTimer = setTimeout(() => {
+            if (node.style?.opacity === '0') {
+              try { node.textContent = ''; } catch { /* optional */ }
+            }
+          }, 350);
+        } catch { /* optional */ }
       }, duration);
     } catch { /* notifications are optional */ }
+  }
+
+  function showLoginRequiredNotice() {
+    if (!loginRequired() || loginNoticeShown) return;
+    loginNoticeShown = true;
+    plannerToast(LOGIN_REQUIRED_MESSAGE, 5000, { error: true });
   }
 
   function saveHistory() {
@@ -231,9 +394,47 @@
     return historySaveChain;
   }
 
+  // Schedule identity, ignoring metadata Room TBA's refreshActivePlan rewrites
+  // on mount (schedule/room/title, transient stale flags) and the selected tab.
+  // A metadata-only rewrite must never look like a user edit: otherwise it
+  // pushes a phantom undo entry and raises "Schedule updated" on every load.
+  function planStructureSignature(raw) {
+    if (raw == null) return '';
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { return String(raw); }
+    if (!parsed || !Array.isArray(parsed.plans)) return String(raw);
+    const plans = parsed.plans
+      .filter(plan => Array.isArray(plan?.sections)
+        && plan.sections.some(section => section && typeof section === 'object'))
+      .map(plan => {
+        const term = String(plan?.termId ?? '');
+        const sections = plan.sections
+          .filter(section => section && typeof section === 'object')
+          .map(section => {
+            const code = normalizeText(section.courseCode || section.course || '');
+            return `${code}|${canonicalSectionKey(code, section.section, term)}|${normalizeText(section.type || 'LEC')}`;
+          });
+        return `${String(plan?.id ?? '')}@${term}:${sections.join(',')}`;
+      });
+    return plans.join('||');
+  }
+
+  function rawHash(raw) {
+    const text = String(raw ?? '');
+    let hash = 2166136261;
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(16);
+  }
+
   // Called after every render: a changed plan means the user moved a subject.
   function recordPlannerChange({ silent = false } = {}) {
     if (history.suspended) return;
+    // Wait for the class cache: its alias map is needed to compare dashed
+    // Room TBA section names (TBA-1L) with their original AMIS names (TBA1).
+    if (!cacheLoaded) return;
     const current = readPlan();
     if (!history.loaded) {
       // The saved undo/redo stacks are still being read. Do not overwrite them
@@ -250,6 +451,11 @@
       return;
     }
     if (current === history.last) return;
+    if (planStructureSignature(current) === planStructureSignature(history.last)) {
+      history.last = current;
+      saveHistory();
+      return;
+    }
     if (history.last !== null) {
       history.undo.push(history.last);
       if (history.undo.length > HISTORY_LIMIT) history.undo.shift();
@@ -262,7 +468,7 @@
   }
 
   function syncHistoryButtons() {
-    const locked = applyLocked() || history.suspended
+    const locked = plannerLocked() || history.suspended
       || [...connectViews].some(view => view.generating || view.preparing || view.refreshing);
     for (const view of connectViews) {
       if (!view.undoButton) continue;
@@ -274,7 +480,7 @@
   }
 
   function canStepHistory(direction) {
-    if (applyLocked() || history.suspended) return false;
+    if (plannerLocked() || history.suspended) return false;
     if ([...connectViews].some(view => view.generating || view.preparing || view.refreshing)) return false;
     return (direction === 'undo' ? history.undo : history.redo).length > 0;
   }
@@ -293,13 +499,21 @@
       if (to.length > HISTORY_LIMIT) to.shift();
     }
     history.last = next;
-    await saveHistory();
     syncHistoryButtons();
     plannerToast(direction === 'undo' ? 'Undid the last change' : 'Redid the last change');
-    // Room TBA's Svelte store does not listen to storage events. Reload the
-    // planner frame once so it hydrates the restored plan; the session flag
-    // restores the programme and curriculum year.
-    reloadPlannerForSchedule(direction === 'undo' ? 'undo' : 'redo');
+    // Apply the restored snapshot to the live planner immediately. Updated
+    // Room TBA builds (and deployed builds with the page-world store bridge)
+    // hydrate the Svelte store in place, so Undo/Redo never reloads the frame
+    // or flashes the red-grid loading screen.
+    const historySaved = saveHistory();
+    const synced = syncPlannerPlanInPlace();
+    if (!synced) {
+      // Bare old build with no in-place store bridge: still suppress the
+      // red-grid loader across the fallback reload so Undo/Redo stays calm.
+      notifyRoomTbaDragParent(false, 2500);
+      reloadPlannerForSchedule(direction === 'undo' ? 'undo' : 'redo');
+    }
+    await historySaved;
     return true;
   }
 
@@ -349,10 +563,11 @@
   // ---- 2018 BSCS curriculum picker + randomized schedule -----------------
   const scheduleData = globalThis.GradeSimPlannerSchedule || null;
   let curriculumHost = null;
-  const programState = { select: null, signature: '', code: '', reported: '' };
+  const programState = { select: null, signature: '', code: '', reported: '', nativeOptions: [] };
   const PROGRAM_SESSION_KEY = 'gradesimPlannerProgram';
   const YEAR_SESSION_KEY = 'gradesimPlannerYear';
   const AUTO_RELOAD_SESSION_KEY = 'gradesimPlannerAutoReload';
+  let restoreYearOnNextBind = false;
   const readSession = key => {
     try { return String(globalThis.sessionStorage?.getItem?.(key) || ''); } catch { return ''; }
   };
@@ -456,7 +671,7 @@
   function hideSiteCourseChips(host) {
     const scope = host?.parentElement;
     if (!scope) return;
-    const isCode = text => /^[A-Z]{2,8}\s*\d{1,3}[A-Z]?$/.test(text);
+    const isCode = text => /^[A-Z]{2,8}\s*\d{1,3}(?:\.\d{1,2})?[A-Z]?$/.test(text);
     for (const container of scope.querySelectorAll?.('div,ul,ol,section') || []) {
       if (container === host || container.contains?.(host)) continue;
       if (container.closest?.('#gradesim-curriculum-host')) continue;
@@ -471,13 +686,74 @@
     }
   }
 
+  function nativeProgramOptions(select) {
+    return [...(select?.options || [])]
+      .map(option => ({ value: option.value, text: String(option.textContent || '').trim() }))
+      .filter(option => option.value && option.text);
+  }
+
+  function fallbackProgramOptions() {
+    if (Array.isArray(programState.nativeOptions) && programState.nativeOptions.length) {
+      return programState.nativeOptions;
+    }
+    const programs = globalThis.UPLB_PROGRAMS || {};
+    return Object.values(programs)
+      .map(program => ({
+        value: normalizeText(program?.code || ''),
+        text: String(program?.name || program?.code || '').trim(),
+      }))
+      .filter(option => option.value && option.text)
+      .sort((a, b) => a.text.localeCompare(b.text));
+  }
+
+  function fillOwnProgramSelect(view, options) {
+    view.programSelect.replaceChildren();
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = 'Pick a Program';
+    view.programSelect.append(placeholder);
+    for (const option of options) {
+      const copy = document.createElement('option');
+      copy.value = option.value;
+      copy.textContent = option.text;
+      view.programSelect.append(copy);
+    }
+    if (!programState.code) programState.code = readSession(PROGRAM_SESSION_KEY);
+    if (!programState.code) {
+      try {
+        const fromUrl = new URL(location.href).searchParams.get('program') || '';
+        programState.code = programCodeFor(fromUrl);
+      } catch { /* optional */ }
+    }
+    const chosen = programState.code
+      ? [...view.programSelect.options].find(option => programCodeFor(option.textContent) === programState.code)
+      : null;
+    view.programSelect.value = chosen ? chosen.value : '';
+    view.programCode = chosen ? programState.code : '';
+    if (!chosen) programState.code = '';
+    reportProgram(programState.code);
+    rebuildCurriculum(view);
+  }
+
   function bindProgramSelect(view) {
+    if (!view?.programSelect) return;
     const select = programSelect();
-    if (!select || !view?.programSelect) return;
+    if (!select) {
+      // Room TBA fetches its programme list asynchronously. Populate our own
+      // picker immediately (cached native options, then bundled UPLB
+      // programmes) so a remount never flashes blank dropdowns.
+      if (!view.programFallbackReady) {
+        view.programFallbackReady = true;
+        fillOwnProgramSelect(view, fallbackProgramOptions());
+      }
+      return;
+    }
     const signature = [...(select.options || [])].map(option => option.textContent).join('|');
-    if (programState.select === select && programState.signature === signature) return;
+    const ownOptions = view.programSelect.options?.length || 0;
+    if (programState.select === select && programState.signature === signature && ownOptions > 1) return;
     programState.select = select;
     programState.signature = signature;
+    programState.nativeOptions = nativeProgramOptions(select);
     // The planner's own select stays in the page as the value carrier, but the
     // visible control is ours so it can start on "Pick a Program".
     if (select.style) select.style.display = 'none';
@@ -500,6 +776,8 @@
     // by the background when the AMIS tab closes.
     const autoReload = readSession(AUTO_RELOAD_SESSION_KEY) === '1';
     if (autoReload) writeSession(AUTO_RELOAD_SESSION_KEY, '');
+    const restoreYear = autoReload || restoreYearOnNextBind;
+    restoreYearOnNextBind = false;
     if (!programState.code) programState.code = readSession(PROGRAM_SESSION_KEY);
     if (!programState.code) {
       try {
@@ -523,7 +801,7 @@
       try { select.dispatchEvent(new Event('change', { bubbles: true })); } catch { /* optional */ }
     }
     reportProgram(programState.code);
-    rebuildCurriculum(view, { restoreYear: autoReload });
+    rebuildCurriculum(view, { restoreYear });
   }
 
   // Tell the background the programme currently shown in this AMIS tab. It is
@@ -544,6 +822,7 @@
 
   // Mirror the choice onto the planner's hidden select so its plan follows.
   function chooseProgram(view, option) {
+    if (plannerLocked()) return;
     const select = programState.select;
     const text = String(option?.textContent || '').trim();
     programState.code = programCodeFor(text);
@@ -558,6 +837,7 @@
       try { select.dispatchEvent(new Event('change', { bubbles: true })); } catch { /* Optional. */ }
     }
     rebuildCurriculum(view);
+    if (view.curriculumYear) writeSession(YEAR_SESSION_KEY, view.curriculumYear);
     hideSiteCourseChips(curriculumHost);
   }
 
@@ -601,27 +881,36 @@
       view.curriculumSelect.append(option);
     }
 
-    // Restore the year/semester only after our own reload; a fresh tab or a
-    // normal reload starts on the first group.
-    const rememberedYear = restoreYear ? readSession(YEAR_SESSION_KEY) : '';
-    const canRestoreCustom = rememberedYear === CUSTOM_KEY && customSubjects.length > 0;
-    if (!view.curriculumYear
-      && (canRestoreCustom || groups.some(entry => entry.key === rememberedYear))) {
-      view.curriculumYear = rememberedYear;
+    // Restore the remembered year/semester on every bind, including the first
+    // planner open and any Room TBA remount. When the session has no explicit
+    // choice, match the stored generated-schedule list so the picker never
+    // starts on 1st Year — 1st Sem while the saved list says another year.
+    const rememberedYear = readSession(YEAR_SESSION_KEY) || '';
+    const canRestoreRemembered = rememberedYear === CUSTOM_KEY
+      ? customSubjects.length > 0
+      : groups.some(entry => entry.key === rememberedYear);
+    const savedYearEntry = savedSchedule?.label
+      ? groups.find(entry => entry.label === savedSchedule.label)
+      : null;
+    if (!view.curriculumYear) {
+      if (canRestoreRemembered) view.curriculumYear = rememberedYear;
+      else if (savedYearEntry) view.curriculumYear = savedYearEntry.key;
     }
     if (view.curriculumYear !== CUSTOM_KEY
       && !groups.some(entry => entry.key === view.curriculumYear)) {
-      view.curriculumYear = groups[0]?.key || CUSTOM_KEY;
+      view.curriculumYear = canRestoreRemembered
+        ? rememberedYear
+        : (savedYearEntry?.key || groups[0]?.key || CUSTOM_KEY);
     }
     view.curriculumSelect.value = view.curriculumYear;
     view.curriculumSelect.style.color = '#292524';
     view.curriculumSelect.style.fontWeight = '400';
-    view.curriculumSelect.disabled = applyLocked();
+    view.curriculumSelect.disabled = plannerLocked();
     const noSelection = !groups.length && !customSubjects.length;
     const customEmpty = view.curriculumYear === CUSTOM_KEY && !customSubjects.length;
-    view.createScheduleButton.disabled = applyLocked() || noSelection || customEmpty;
-    if (view.topRevealButton) view.topRevealButton.disabled = applyLocked() || noSelection || customEmpty;
-    view.curriculumAllButton.disabled = applyLocked()
+    view.createScheduleButton.disabled = plannerLocked() || noSelection || customEmpty;
+    if (view.topRevealButton) view.topRevealButton.disabled = plannerLocked() || noSelection || customEmpty;
+    view.curriculumAllButton.disabled = plannerLocked()
       || view.curriculumYear === CUSTOM_KEY || !groups.length;
     renderCurriculumCodes(view);
     renderCustomSchedule(view);
@@ -653,6 +942,7 @@
     if (!view?.browseAllButton || view.browseAllButton.dataset.ready === 'true') return;
     view.browseAllButton.dataset.ready = 'true';
     view.browseAllButton.addEventListener('click', () => {
+      if (plannerLocked()) return;
       const original = [...(document.querySelectorAll?.('button,a') || [])]
         .find(element => /BROWSE ALL COURSES/i.test(normalizeText(element.textContent)) && !isOurNode(element));
       if (original) {
@@ -900,10 +1190,37 @@
     `;
   }
 
+  // Room TBA re-creates PlannerScreen whenever it accepts a live AMIS payload.
+  // Drop views whose host slot left the DOM; otherwise the next render moves
+  // the old curriculum bar into the new sidebar too and duplicates the program
+  // and curriculum pickers.
+  function pruneStaleViews() {
+    let removed = false;
+    for (const view of [...connectViews]) {
+      if (view?.slot?.isConnected) continue;
+      removed = true;
+      connectViews.delete(view);
+      try { view.curriculumBar?.remove?.(); } catch { /* optional */ }
+      try { view.lockOverlay?.remove?.(); } catch { /* optional */ }
+    }
+    if (removed) {
+      restoreYearOnNextBind = true;
+      // A live AMIS payload remounts Room TBA's PlannerScreen. Reconcile once
+      // the new view is up so compact section aliases (B1C -> B-1C) imported
+      // from AMIS enrollment refs or saved in an older plan are migrated.
+      pendingUnitReconcile = true;
+    }
+    if (curriculumHost && !curriculumHost.isConnected) curriculumHost = null;
+  }
+
   // Move the picker into the sidebar, re-attaching it when the planner re-renders
   // the sidebar. Falls back to the toolbar surface when no anchor is found.
   function mountCurriculum(view) {
     if (!view?.curriculumBar) return;
+    if (view.slot && !view.slot.isConnected) {
+      try { view.curriculumBar.remove?.(); } catch { /* optional */ }
+      return;
+    }
     ensureCustomScheduleStyle();
     if (curriculumHost?.isConnected && view.curriculumBar.isConnected) return;
     const anchor = sidebarAnchor();
@@ -1015,12 +1332,17 @@
       };
       parsed.plans.push(plan);
     }
+    const withRoomTbaAlias = section => ({
+      ...section,
+      section: roomTbaSectionName(section.courseCode, section.section, section.type || 'LEC', termKey),
+    });
     const clean = sections.map(plannerSectionRecord)
+      .map(withRoomTbaAlias)
       .filter(section => section.courseCode && section.section);
     const dedupe = list => {
       const seen = new Set();
       return list.filter(section => {
-        const key = `${normalizeText(section?.courseCode)}|${normalizeText(section?.section)}|${normalizeText(section?.type || 'LEC')}`;
+        const key = normalizedSectionKey(section?.courseCode, section?.section, section?.type || 'LEC', termKey);
         if (seen.has(key)) return false;
         seen.add(key);
         return true;
@@ -1039,15 +1361,17 @@
     }
     const existing = (Array.isArray(plan.sections) ? plan.sections : [])
       .filter(section => section
+        && typeof section === 'object'
         && Array.isArray(section.schedule)
-        && section.schedule.every(part => typeof part === 'string'));
+        && section.schedule.every(part => typeof part === 'string'))
+      .map(withRoomTbaAlias);
     if (!merge) {
       plan.sections = dedupe(clean);
     } else {
       const seen = new Set(existing.map(item =>
-        `${normalizeText(item?.courseCode)}|${normalizeText(item?.section)}|${normalizeText(item?.type || 'LEC')}`));
+        normalizedSectionKey(item?.courseCode, item?.section, item?.type || 'LEC', termKey)));
       for (const section of clean) {
-        const key = `${section.courseCode}|${section.section}|${section.type}`;
+        const key = normalizedSectionKey(section.courseCode, section.section, section.type, termKey);
         if (seen.has(key)) continue;
         seen.add(key);
         existing.push(section);
@@ -1088,10 +1412,12 @@
   }
 
   function cachePlannedSection(row) {
+    const courseCode = row.course?.course_code || row.course_code;
+    const type = row.type || 'LEC';
     return plannerSectionRecord({
-      courseCode: row.course?.course_code || row.course_code,
-      section: row.section,
-      type: row.type || 'LEC',
+      courseCode,
+      section: roomTbaSectionName(courseCode, row.section, type, row.term_id ?? activeTermKey()),
+      type,
       schedule: classDateLabel(row.class_dates),
       roomCode: row.facility_id || row.roomCode || '',
       courseTitle: row.course?.title || '',
@@ -1123,31 +1449,140 @@
 
   // The plan before the drag/removal, so the previously chosen child is kept
   // when the new lecture is the same or its alternatives are restored.
+  // Include every snapshot, not just the first non-empty one: history.last
+  // can already be the post-drop lecture-only plan, while the chosen child is
+  // in the undo snapshot. Returning the first snapshot alone reset a moved
+  // section to the first AMIS lab (EF-1L).
   function previousPlanSections(term, code) {
     const snapshots = [history.last, ...[...history.undo].reverse()];
+    const out = [];
+    const seen = new Set();
     for (const raw of snapshots) {
-      const sections = planSectionsForCode(raw, term, code);
-      if (sections.length) return sections;
+      for (const section of planSectionsForCode(raw, term, code)) {
+        const key = normalizedSectionKey(section?.courseCode, section?.section, section?.type || 'LEC', term);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(section);
+      }
     }
-    return [];
+    return out;
   }
 
   let repairingPlanUnits = false;
-  let pendingUnitReconcile = false;
-  let reconcileNeedsFreshCache = false;
+
+  // Cache rows by course/squashed section/type so a plan section may be
+  // matched whether it still uses AMIS B1C or Room TBA's live alias B-1C.
+  function planCacheRowsForTerm(term) {
+    const rows = withEmbeddedParentRows(classesForTerm(term));
+    const map = new Map();
+    for (const row of rows) {
+      const code = normalizeText(row.course?.course_code || row.course_code);
+      const type = normalizeText(row.type || 'LEC');
+      const rawSection = normalizeText(row.section);
+      const target = roomTbaSectionTarget(code, rawSection, type, term);
+      const keys = new Set([
+        `${code}|${squashed(rawSection)}|${type}`,
+        `${code}|${squashed(target)}|${type}`,
+        `${code}|${canonicalSectionKey(code, rawSection, term)}|${type}`,
+      ]);
+      for (const key of keys) if (!map.has(key)) map.set(key, row);
+    }
+    return map;
+  }
+
+  // Room TBA's live overlay renames compact conjoined children to dashed
+  // aliases (ABE 52 B1C -> B-1C, DEVC 30 UV11R -> UV1-1R) so its own parent
+  // parser groups them. Any plan imported from AMIS enrollment refs or saved
+  // before this update still has the undashed name; rename it in place (and
+  // refresh its schedule/room from the AMIS cache) so Room TBA's refresh no
+  // longer marks the child stale.
+  function migrateActivePlanAliases(raw, term) {
+    if (!raw) return { changed: false, reload: false, raw, plan: null, parsed: null };
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { return { changed: false, reload: false, raw, plan: null, parsed: null }; }
+    if (!parsed || !Array.isArray(parsed.plans)) return { changed: false, reload: false, raw, plan: null, parsed: null };
+    const key = String(term || activeTermKey() || '');
+    const activeId = parsed.activePlanIdByTerm?.[key];
+    const plan = parsed.plans.find(item => item && String(item.id) === String(activeId))
+      || parsed.plans.find(item => item && String(item.termId) === key)
+      || null;
+    if (!plan || !Array.isArray(plan.sections) || !plan.sections.length) {
+      return { changed: false, reload: false, raw, plan, parsed };
+    }
+    const aliases = roomTbaAliasMap(term);
+    if (!aliases.size) return { changed: false, reload: false, raw, plan, parsed };
+    const cacheTerm = String(cache?.term ?? term ?? '').trim();
+    const rowByKey = planCacheRowsForTerm(term || cacheTerm);
+    let changed = false;
+    // Only an identity change (alias rename, duplicate removal) requires a
+    // page reload to hydrate Room TBA's store. Refreshing a section that Room
+    // TBA temporarily marked stale during its DB-only mount must not reload:
+    // that reload resets the live overlay and makes the next mount stale again,
+    // which was an endless reload loop on aliased CPT/recit sections.
+    let reload = false;
+    const seen = new Map();
+    const next = [];
+    for (const section of plan.sections) {
+      if (!section || typeof section !== 'object') { next.push(section); continue; }
+      const code = normalizeText(section.courseCode);
+      const type = normalizeText(section.type || 'LEC');
+      const currentName = normalizeText(section.section);
+      const targetName = code && currentName
+        ? normalizeText(roomTbaSectionTarget(code, currentName, type, term))
+        : currentName;
+      const renamed = Boolean(targetName && targetName !== currentName);
+      if (renamed) {
+        section.section = targetName;
+        changed = true;
+        reload = true;
+      }
+      const row = code && targetName
+        ? rowByKey.get(`${code}|${squashed(targetName)}|${type}`)
+        : null;
+      if (row && (renamed || section.stale)) {
+        const fresh = cachePlannedSection(row);
+        section.courseCode = fresh.courseCode || section.courseCode;
+        section.type = fresh.type || type;
+        section.schedule = fresh.schedule;
+        section.roomCode = fresh.roomCode;
+        section.courseTitle = fresh.courseTitle || section.courseTitle || null;
+        delete section.stale;
+        changed = true;
+      }
+      const dedupeKey = normalizedSectionKey(
+        section.courseCode, section.section, section.type || 'LEC', term,
+      );
+      if (seen.has(dedupeKey)) {
+        changed = true;
+        reload = true;
+        const at = seen.get(dedupeKey);
+        if (Boolean(next[at]?.stale) && !section.stale) next[at] = section;
+        continue;
+      }
+      seen.set(dedupeKey, next.length);
+      next.push(section);
+    }
+    if (!changed) return { changed: false, reload: false, raw, plan, parsed };
+    plan.sections = next;
+    return { changed: true, reload, raw: JSON.stringify(parsed), plan, parsed };
+  }
+
+  async function finishPlanAliasMigration(raw, term) {
+    try { globalThis.localStorage?.setItem?.(PLAN_KEY, raw); } catch { return false; }
+    history.last = raw;
+    await saveHistory();
+    debugLog('plan alias migration', { term });
+    return reloadPlannerForSchedule('plan alias migration');
+  }
 
   // Compare the plan (Room TBA's version) with AMIS's section links. Add only
   // the missing lecture/child and drop extra child alternatives; never rebuild
   // the whole plan. This is what keeps ABE 52 B + B2C together after a drag or
   // a class refresh.
   async function ensureActivePlanUnits() {
-    if (repairingPlanUnits || applyLocked()) return false;
+    if (repairingPlanUnits || plannerLocked()) return false;
     if ([...connectViews].some(view => view.generating || view.preparing)) return false;
     const term = activeTermKey().trim();
-    const plan = activePlanForTerm(term);
-    if (!plan || !Array.isArray(plan.sections)) return false;
-    const planned = plan.sections.filter(section => section && !section.stale);
-    if (!planned.length) return false;
     if (reconcileNeedsFreshCache) {
       reconcileNeedsFreshCache = false;
       try {
@@ -1155,10 +1590,39 @@
         if (stored?.amisInstructors) cache = stored.amisInstructors;
       } catch { /* optional */ }
     }
+    const rawBefore = readPlan();
+    const migration = migrateActivePlanAliases(rawBefore, term);
+    const plan = migration.plan;
+    if (!plan || !Array.isArray(plan.sections)) return false;
+    let wroteMigration = false;
+    if (migration.changed) {
+      try { globalThis.localStorage?.setItem?.(PLAN_KEY, migration.raw); } catch { return false; }
+      wroteMigration = true;
+    }
+    // A stale flag on an already-aliased section is Room TBA's transient
+    // DB-only mount notice, not an edit. Clean the stored plan and ask Room TBA
+    // to re-apply the live rows in place instead of reloading the whole frame.
+    const finishSilentCleanup = async () => {
+      history.last = migration.raw;
+      await saveHistory();
+      debugLog('plan unit cleanup', { term });
+      requestLiveClassesRefresh('plan unit cleanup');
+      return false;
+    };
+    const planned = plan.sections.filter(section => section && !section.stale);
+    if (!planned.length) {
+      if (!wroteMigration) return false;
+      if (migration.reload) return finishPlanAliasMigration(migration.raw, term);
+      return finishSilentCleanup();
+    }
     const codes = new Set(planned.map(section => normalizeText(section?.courseCode)).filter(Boolean));
     const classes = classesForTerm(term).filter(row =>
       codes.has(normalizeText(row.course?.course_code || row.course_code)));
-    if (!classes.length) return false;
+    if (!classes.length) {
+      if (!wroteMigration) return false;
+      if (migration.reload) return finishPlanAliasMigration(migration.raw, term);
+      return finishSilentCleanup();
+    }
     const rowsByCourse = new Map();
     for (const row of classes) {
       const code = normalizeText(row.course?.course_code || row.course_code);
@@ -1167,7 +1631,7 @@
     }
     const additions = [];
     const removeKeys = new Set();
-    const keyOf = section => `${normalizeText(section.courseCode)}|${normalizeText(section.section)}|${normalizeText(section.type || 'LEC')}`;
+    const keyOf = section => normalizedSectionKey(section.courseCode, section.section, section.type || 'LEC', term);
     const byCourse = new Map();
     for (const section of planned) {
       const code = normalizeText(section?.courseCode);
@@ -1182,17 +1646,17 @@
       const cacheByKey = new Map();
       const cacheBySection = new Map();
       for (const row of courseRows) {
-        const section = normalizeText(row.section);
+        const sectionKey = canonicalSectionKey(code, row.section, term);
         const type = normalizeText(row.type || 'LEC');
-        if (!cacheByKey.has(`${section}|${type}`)) cacheByKey.set(`${section}|${type}`, row);
-        if (!cacheBySection.has(section)) cacheBySection.set(section, row);
+        if (!cacheByKey.has(`${sectionKey}|${type}`)) cacheByKey.set(`${sectionKey}|${type}`, row);
+        if (!cacheBySection.has(sectionKey)) cacheBySection.set(sectionKey, row);
       }
       // AMIS's explicit parent link wins over the section-name pattern.
       const unitForRow = row => {
         const explicit = normalizeText(row?.parent?.section);
         const section = normalizeText(row?.section);
         if (explicit && explicit !== section && names.has(explicit)) return explicit;
-        return resolveUnitIn(names, section, row?.type);
+        return resolveUnitIn(names, section, row?.type, code, term);
       };
       const lectures = sections.filter(section => (normalizeText(section.type) || 'LEC') === 'LEC');
       const children = sections.filter(section => (normalizeText(section.type) || 'LEC') !== 'LEC');
@@ -1200,23 +1664,27 @@
       // A child whose AMIS parent is a different lecture still needs that
       // lecture; do not leave an orphan just because another lecture exists.
       for (const child of children) {
-        const cacheChild = cacheByKey.get(`${normalizeText(child.section)}|${normalizeText(child.type || 'LEC')}`)
-          || cacheBySection.get(normalizeText(child.section));
-        const parentSection = cacheChild ? unitForRow(cacheChild) : resolveUnitIn(names, child.section, child.type);
-        if (!parentSection || parentSection === normalizeText(child.section)) continue;
+        const childKey = canonicalSectionKey(code, child.section, term);
+        const cacheChild = cacheByKey.get(`${childKey}|${normalizeText(child.type || 'LEC')}`)
+          || cacheBySection.get(childKey);
+        const parentSection = cacheChild ? unitForRow(cacheChild)
+          : resolveUnitIn(names, child.section, child.type, code, term);
+        if (!parentSection || canonicalSectionKey(code, parentSection, term) === childKey) continue;
         const parentPresent = sections.some(section =>
           (normalizeText(section.type) || 'LEC') === 'LEC'
-          && normalizeText(section.section) === parentSection);
+          && canonicalSectionKey(code, section.section, term) === canonicalSectionKey(code, parentSection, term));
         if (parentPresent) continue;
-        const parentRow = courseRows.find(row => normalizeText(row.section) === parentSection
+        const parentRow = courseRows.find(row =>
+          canonicalSectionKey(code, row.section, term) === canonicalSectionKey(code, parentSection, term)
           && (normalizeText(row.type) || 'LEC') === 'LEC');
         if (parentRow) additions.push(cachePlannedSection(parentRow));
       }
       if (!lecture && children.length) {
         // A child survived without its lecture: restore the AMIS parent.
         const child = children[0];
-        const parentSection = resolveUnitIn(names, child.section, child.type);
-        const parentRow = courseRows.find(row => normalizeText(row.section) === parentSection
+        const parentSection = resolveUnitIn(names, child.section, child.type, code, term);
+        const parentRow = courseRows.find(row =>
+          canonicalSectionKey(code, row.section, term) === canonicalSectionKey(code, parentSection, term)
           && (normalizeText(row.type) || 'LEC') === 'LEC');
         if (parentRow) additions.push(cachePlannedSection(parentRow));
         continue;
@@ -1228,18 +1696,22 @@
         return unitForRow(row) === normalizeText(lecture.section);
       });
       if (!amisChildren.length) continue;
+      const lectureKey = canonicalSectionKey(code, lecture.section, term);
       const matching = children.filter(child => {
-        const cacheChild = cacheByKey.get(`${normalizeText(child.section)}|${normalizeText(child.type || 'LEC')}`)
-          || cacheBySection.get(normalizeText(child.section));
-        return (cacheChild ? unitForRow(cacheChild) : resolveUnitIn(names, child.section, child.type))
-          === normalizeText(lecture.section);
+        const childKey = canonicalSectionKey(code, child.section, term);
+        const cacheChild = cacheByKey.get(`${childKey}|${normalizeText(child.type || 'LEC')}`)
+          || cacheBySection.get(childKey);
+        const parent = cacheChild ? unitForRow(cacheChild)
+          : resolveUnitIn(names, child.section, child.type, code, term);
+        return canonicalSectionKey(code, parent, term) === lectureKey;
       });
       if (!matching.length) {
         const previous = previousPlanSections(term, code);
         const previousChild = previous.find(section => (normalizeText(section.type) || 'LEC') !== 'LEC'
-          && resolveUnitIn(names, section.section, section.type) === normalizeText(lecture.section));
+          && canonicalSectionKey(code, resolveUnitIn(names, section.section, section.type, code, term), term) === lectureKey);
         const chosen = previousChild
-          ? amisChildren.find(row => normalizeText(row.section) === normalizeText(previousChild.section)
+          ? amisChildren.find(row => canonicalSectionKey(code, row.section, term)
+            === canonicalSectionKey(code, previousChild.section, term)
             && (normalizeText(row.type) || 'LEC') === (normalizeText(previousChild.type) || 'LEC'))
           : null;
         additions.push(cachePlannedSection(chosen || amisChildren[0]));
@@ -1247,10 +1719,11 @@
         for (const extra of matching.slice(1)) removeKeys.add(keyOf(extra));
       }
     }
-    if (!additions.length && !removeKeys.size) return false;
+    if (!additions.length && !removeKeys.size && !wroteMigration) return false;
     repairingPlanUnits = true;
     try {
-      let raw = readPlan();
+      const beforeFinal = readPlan();
+      let raw = beforeFinal;
       if (additions.length) {
         raw = writePlannerSections(additions, { merge: true, termId: term }) || raw;
       }
@@ -1259,22 +1732,29 @@
           const parsed = JSON.parse(raw);
           const key = String(term || '');
           const activeId = parsed?.activePlanIdByTerm?.[key];
-          const target = parsed.plans?.find(item => item && String(item.id) === String(activeId));
+          const target = parsed.plans?.find(item => item && String(item.id) === String(activeId))
+            || parsed.plans?.find(item => item && String(item.termId) === key);
           if (target && Array.isArray(target.sections)) {
             target.sections = target.sections.filter(section => !removeKeys.has(keyOf(section)));
             raw = JSON.stringify(parsed);
           }
         } catch { /* keep the additions */ }
       }
-      if (raw && raw !== readPlan()) {
-        try { globalThis.localStorage?.setItem?.(PLAN_KEY, raw); } catch { return false; }
+      const planChanged = Boolean(raw && raw !== beforeFinal);
+      if (raw && (planChanged || migration.reload)) {
+        if (planChanged) {
+          try { globalThis.localStorage?.setItem?.(PLAN_KEY, raw); } catch { return false; }
+        }
         history.last = raw;
         await saveHistory();
-        debugLog('plan unit reconcile', { additions: additions.length, removed: removeKeys.size, term });
-        // The Svelte planner store does not listen to storage events; reload
-        // once so it hydrates the repaired unit.
-        reloadPlannerForSchedule('plan unit reconcile');
-        return true;
+        debugLog('plan unit reconcile', { additions: additions.length, removed: removeKeys.size, aliasMigration: wroteMigration, term });
+        return reloadPlannerForSchedule('plan unit reconcile');
+      }
+      if (wroteMigration) {
+        history.last = raw;
+        await saveHistory();
+        debugLog('plan unit cleanup', { term });
+        requestLiveClassesRefresh('plan unit cleanup');
       }
       return false;
     } finally {
@@ -1282,6 +1762,7 @@
     }
   }
   try { globalThis.gradeSimEnsurePlanUnits = ensureActivePlanUnits; } catch { /* optional */ }
+  try { globalThis.gradeSimCoursesForAmis = coursesForAmis; } catch { /* optional */ }
 
   // A Room TBA drag replaces the whole course with the dragged offering rows.
   // Its parent rule does not recognise CPT names such as B2C, so the lecture or
@@ -1291,19 +1772,54 @@
   let manualRemoveAt = 0;
   try {
     let plannerDragging = false;
+    let plannerPressedLabel = null;
+    // Focus loss (for example the Snipping Tool overlay) can steal pointer
+    // capture mid-drag on deployed Room TBA builds, whose own drag cleanup only
+    // listens for pointerup/pointercancel on the block. Dispatch a cancel on
+    // the pressed block so its Svelte drag state, ghosts and long-press timer
+    // clear instead of leaving stuck dashed boxes.
+    const cancelStuckRoomTbaDrag = () => {
+      const label = plannerPressedLabel;
+      plannerPressedLabel = null;
+      if (!plannerDragging && !label) return;
+      plannerDragging = false;
+      notifyRoomTbaDragParent(false, 900);
+      if (!label?.dispatchEvent) return;
+      try {
+        const cancel = typeof PointerEvent === 'function'
+          ? new PointerEvent('pointercancel', { bubbles: true })
+          : new Event('pointercancel', { bubbles: true });
+        label.dispatchEvent(cancel);
+      } catch { /* optional */ }
+    };
     document.addEventListener?.('pointerdown', event => {
-      if (!event.target?.closest?.('.planner-block__label')) return;
+      const label = event.target?.closest?.('.planner-block__label');
+      if (!label) return;
+      plannerPressedLabel = label;
       plannerDragging = true;
       plannerInteractedAt = Date.now();
+      notifyRoomTbaDragParent(true);
     }, true);
     document.addEventListener?.('pointerup', () => {
+      plannerPressedLabel = null;
       if (!plannerDragging) return;
       plannerDragging = false;
-      setTimeout(() => { void ensureActivePlanUnits(); }, 250);
+      notifyRoomTbaDragParent(false, 900);
+      setTimeout(() => { void ensureActivePlanUnits().catch(() => {}); }, 250);
       // A slow alternative lookup can persist after the first attempt.
-      setTimeout(() => { void ensureActivePlanUnits(); }, 1200);
+      setTimeout(() => { void ensureActivePlanUnits().catch(() => {}); }, 1200);
     }, false);
-    document.addEventListener?.('pointercancel', () => { plannerDragging = false; }, true);
+    document.addEventListener?.('pointercancel', () => {
+      plannerPressedLabel = null;
+      if (!plannerDragging) return;
+      plannerDragging = false;
+      notifyRoomTbaDragParent(false, 900);
+    }, true);
+    globalThis.window?.addEventListener?.('blur', cancelStuckRoomTbaDrag, false);
+    globalThis.window?.addEventListener?.('pagehide', cancelStuckRoomTbaDrag, false);
+    document.addEventListener?.('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') cancelStuckRoomTbaDrag();
+    }, true);
     document.addEventListener?.('click', event => {
       const control = event.target?.closest?.('button, [role="button"]');
       if (!control) return;
@@ -1320,12 +1836,136 @@
       lastPlanRaw = raw;
       if (!plannerInteractedAt || Date.now() - plannerInteractedAt > 5000) return;
       if (manualRemoveAt && Date.now() - manualRemoveAt < 3000) return;
-      setTimeout(() => { void ensureActivePlanUnits(); }, 200);
+      setTimeout(() => { void ensureActivePlanUnits().catch(() => {}); }, 200);
     }, 500);
   } catch { /* optional */ }
 
+  // Native Room TBA lab drags are optimistic Svelte state updates. Tell the
+  // embedded AMIS dialog when a block drag is active or just settled so its
+  // red-grid loading fallback never flashes over the swap.
+  function notifyRoomTbaDragParent(active, cooldownMs = 0) {
+    const parent = globalThis.window?.parent;
+    if (!parent || parent === globalThis.window) return;
+    try {
+      parent.postMessage({
+        type: 'ROOM_TBA_LOCAL_SWAP_ACTIVITY',
+        active: Boolean(active),
+        cooldownMs: Math.max(0, Number(cooldownMs) || 0),
+        at: Date.now(),
+      }, AMIS_ORIGIN);
+    } catch { /* optional */ }
+  }
+
+  // Deployed Room TBA's ghost layer only splits alternatives that share the
+  // exact same start/end slot. Overlapping but different-length alternatives
+  // (for example CHEM 32.1 7L Thu 7-1, 12L Thu 10-4 and 8L Thu 1-7) would
+  // otherwise stack full-width, hiding the lower ghosts from pointer hit-tests.
+  // Re-lane every active ghost by its actual interval; Room TBA's own hover and
+  // drop handlers still read the same [data-ghost] nodes via elementFromPoint.
+  function enhanceRoomTbaGhostLanes() {
+    if (document.documentElement?.dataset?.roomTbaPlanSync === '1') return;
+    const ghosts = [...(document.querySelectorAll?.('.planner-ghost') || [])];
+    if (!ghosts.length) return;
+    const byBody = new Map();
+    let order = 0;
+    for (const ghost of ghosts) {
+      if (!ghost || ghost.hidden) continue;
+      const body = ghost.closest?.('.planner-grid__day-body');
+      if (!body) continue;
+      const top = parseFloat(ghost.style?.top);
+      const height = parseFloat(ghost.style?.height);
+      if (!Number.isFinite(top) || !Number.isFinite(height) || height <= 0) continue;
+      let list = byBody.get(body);
+      if (!list) {
+        list = [];
+        byBody.set(body, list);
+      }
+      list.push({ ghost, top, end: top + height, order: order++ });
+    }
+    for (const list of byBody.values()) {
+      const sorted = [...list].sort((a, b) =>
+        a.top - b.top || a.end - b.end || a.order - b.order);
+      let cluster = [];
+      let laneEnds = [];
+      let clusterEnd = -Infinity;
+      const apply = () => {
+        const colCount = Math.max(1, laneEnds.length);
+        for (const item of cluster) {
+          const left = `calc(${(item.col / colCount) * 100}% + 1px)`;
+          const width = `calc(${100 / colCount}% - 2px)`;
+          if (!item.ghost.style) continue;
+          if (item.ghost.style.left !== left) item.ghost.style.left = left;
+          if (item.ghost.style.width !== width) item.ghost.style.width = width;
+        }
+        cluster = [];
+        laneEnds = [];
+      };
+      for (const item of sorted) {
+        if (item.top >= clusterEnd - 0.01) {
+          apply();
+          clusterEnd = -Infinity;
+        }
+        let lane = laneEnds.findIndex(end => end <= item.top + 0.01);
+        if (lane === -1) {
+          lane = laneEnds.length;
+          laneEnds.push(item.end);
+        } else {
+          laneEnds[lane] = item.end;
+        }
+        item.col = lane;
+        cluster.push(item);
+        clusterEnd = Math.max(clusterEnd, item.end);
+      }
+      apply();
+    }
+  }
+  try { globalThis.gradeSimEnhanceRoomTbaGhostLanes = enhanceRoomTbaGhostLanes; } catch { /* optional */ }
+
+  // Newer Room TBA builds listen for `gradesim:planner-plan` and rehydrate the
+  // Svelte planner store in place. Use that path when advertised so Undo/Redo,
+  // alias migration, reconciles and fallback schedule writes insert instantly
+  // without reloading/flashing the whole planner frame.
+  function syncPlannerPlanInPlace() {
+    const root = document.documentElement;
+    const fixedBuild = root?.dataset?.roomTbaPlanSync === '1';
+    const pageBridge = root?.getAttribute?.('data-gradesim-roomtba-plan-sync') === '1';
+    if (!fixedBuild && !pageBridge) return false;
+    try {
+      const beforeTick = root?.getAttribute?.('data-gradesim-roomtba-plan-sync-tick') || '';
+      if (typeof Event === 'function') {
+        globalThis.dispatchEvent?.(new Event('gradesim:planner-plan'));
+      } else {
+        globalThis.dispatchEvent?.({ type: 'gradesim:planner-plan', key: PLAN_KEY });
+      }
+      if (fixedBuild) return true;
+      return (root?.getAttribute?.('data-gradesim-roomtba-plan-sync-tick') || '') !== beforeTick;
+    } catch { return false; }
+  }
+
   function reloadPlannerForSchedule(reason) {
-    debugLog('reloading planner to show schedule', { reason });
+    const label = String(reason || '');
+    if (syncPlannerPlanInPlace()) {
+      debugLog('synced planner plan in place', { reason: label });
+      return true;
+    }
+    const automatic = label === 'plan unit reconcile' || label === 'plan alias migration';
+    if (automatic) {
+      // Defense in depth: never let an automatic reconcile reload the same
+      // resulting plan twice in a row. If Room TBA rewrites the plan back to
+      // the pre-reload shape during its own mount race, a second full reload
+      // would repeat that race forever.
+      const planHash = rawHash(readPlan());
+      const now = Date.now();
+      let guard = null;
+      try { guard = JSON.parse(readSession(RELOAD_GUARD_KEY) || 'null'); } catch { /* optional */ }
+      if (guard && guard.reason === label && guard.planHash === planHash
+        && Number(guard.at) && now >= Number(guard.at) && now - Number(guard.at) < RELOAD_GUARD_MS) {
+        debugLog('planner reload suppressed', { reason: label });
+        return false;
+      }
+      writeSession(RELOAD_GUARD_KEY, JSON.stringify({ reason: label, planHash, at: now }));
+    }
+    debugLog('reloading planner to show schedule', { reason: label });
     // Tell the next page load this reload was ours so the programme/year can be
     // restored. A user-initiated reload has no flag and starts fresh.
     writeSession(AUTO_RELOAD_SESSION_KEY, '1');
@@ -1364,13 +2004,17 @@
     const courseOfferings = offerings.filter(offering => normalizeText(offering.course?.course_code) === code);
     const names = sectionNamesIn(courseOfferings);
     const excludedOffering = excludedSection
-      ? courseOfferings.find(offering => normalizeText(offering.section) === normalizeText(excludedSection))
+      ? courseOfferings.find(offering => canonicalSectionKey(code, offering.section, term)
+        === canonicalSectionKey(code, excludedSection, term))
       : null;
-    const unit = excludedSection ? resolveUnitIn(names, excludedSection, excludedOffering?.type) : '';
+    const unit = excludedSection
+      ? resolveUnitIn(names, excludedSection, excludedOffering?.type, code, term)
+      : '';
     const busy = [];
     for (const offering of offerings) {
       const offeringCode = normalizeText(offering.course?.course_code);
-      if (offeringCode === code && (!unit || resolveUnitIn(names, offering.section, offering.type) === unit)) continue;
+      if (offeringCode === code && (!unit
+        || resolveUnitIn(names, offering.section, offering.type, code, term) === unit)) continue;
       for (const date of offering.class_dates || []) {
         const days = data.meetingDays(date?.date);
         const start = data.minutes(date?.start_time);
@@ -1404,7 +2048,8 @@
           const busy = planBusyExcluding(term, courseCode, side.section);
           const picked = scheduleData.pickFittingSection(courseCode, classes, busy, Math.random, { strict: true });
           if (!picked?.length) continue;
-          const child = picked.find(entry => normalizeText(entry.section) !== sectionUnit(entry.section)) || picked[0];
+          const child = picked.find(entry => normalizeText(entry.section)
+            !== effectiveSectionUnit(courseCode, entry.section, entry.type, term)) || picked[0];
           if (!child?.section) continue;
           if (planContainsSection({ courseCode, section: child.section })) continue;
           const added = await addPlannedSection({ courseCode, section: child.section, courseTitle: child.courseTitle });
@@ -1807,6 +2452,16 @@
   chrome.storage.local.get?.('plannerGeneratedSchedule').then(saved => {
     if (savedScheduleCleared) return;
     try { savedSchedule = saved?.plannerGeneratedSchedule ? JSON.parse(saved.plannerGeneratedSchedule) : null; } catch { savedSchedule = null; }
+    // The stored generated list may finish loading after the first view bound.
+    // Align a still-default picker to that list when no year was chosen yet.
+    for (const view of connectViews) {
+      if (!view?.curriculumSelect || readSession(YEAR_SESSION_KEY)) continue;
+      if (!savedSchedule?.label || !Array.isArray(view.curriculumGroups) || !view.curriculumGroups.length) continue;
+      const entry = view.curriculumGroups.find(item => item.label === savedSchedule.label);
+      if (!entry || view.curriculumYear === entry.key) continue;
+      view.curriculumYear = entry.key;
+      rebuildCurriculum(view, { restoreYear: true });
+    }
     // A generation that had to reload to render would otherwise lose its
     // "no live sections / unavoidable overlap" message. Show it once, then clear.
     if (savedSchedule?.missing?.length || savedSchedule?.overlaps > 0) {
@@ -1829,9 +2484,6 @@
   function persistPairCache() {
     try { chrome.storage.local.set?.({ plannerPairCache: scheduleData?.exportPairCache?.() || [] }); } catch { /* optional */ }
   }
-
-  // Digits and letters only, so "T1L" and "T-1L" compare equal.
-  const squashed = value => normalizeText(value).replace(/[^A-Z0-9]/g, '');
 
   // "A-1L", "AB3L", "B2C" and their lecture share one enrollment unit. Keep
   // this in amis-data.js so the planner, Apply validation and conflict repair
@@ -1873,19 +2525,24 @@
       .filter(Boolean));
   }
   // Resolve a child against the sections actually present in this schedule.
-  // ST2R -> ST2 when ST2 is the lecture, otherwise ST; CD11C -> CD1; B2C -> B.
-  function resolveUnitIn(names, section, type) {
+  // ST2R -> ST2 when ST2 is the lecture, otherwise ST; CD11C -> CD1; B2C -> B;
+  // DEVC 30 UV11R -> UV1. Strip one trailing digit at a time so the digit
+  // inside the lecture name is not skipped.
+  function resolveUnitIn(names, section, type, courseCode = '', term = null) {
     const value = normalizeText(section);
     // A lecture is its own unit even if its name ends in digits (ST2, CD1).
     if ((normalizeText(type) || 'LEC') === 'LEC') return value;
-    const parent = sectionUnit(value);
-    if (parent !== value && names.has(parent)) return parent;
-    const stripped = parent.replace(/\d+$/, '');
-    if (stripped && names.has(stripped)) return stripped;
-    return parent;
+    const mapped = courseCode ? roomTbaSectionTarget(courseCode, value, type, term) : value;
+    let candidate = sectionUnit(mapped);
+    while (candidate) {
+      if (candidate !== value && names.has(candidate)) return candidate;
+      if (!/\d$/.test(candidate)) break;
+      candidate = candidate.slice(0, -1);
+    }
+    return sectionUnit(mapped);
   }
-  function unitKeyIn(names, courseCode, section, type) {
-    return `${normalizeText(courseCode)}|${resolveUnitIn(names, section, type)}`;
+  function unitKeyIn(names, courseCode, section, type, term = null) {
+    return `${normalizeText(courseCode)}|${resolveUnitIn(names, section, type, courseCode, term)}`;
   }
 
   // While a generation owns the planner, the plan tabs must not change: every
@@ -1937,15 +2594,21 @@
   function planContainsSection(entry) {
     const code = normalizeText(entry?.courseCode);
     if (!code || !entry?.section) return false;
-    const unit = sectionUnit(entry.section);
-    const isChild = normalizeText(entry.section) !== unit;
+    const term = activeTermKey().trim() || cache?.term || null;
+    const section = normalizeText(entry.section);
+    const unit = effectiveSectionUnit(code, section, entry.type, term);
+    const isChild = section !== unit;
     const plan = activePlanSections(null).filter(item => normalizeText(item?.courseCode) === code);
     if (isChild) {
       // The chosen child section is the key. The planner adds its lecture with
-      // it; a different child means the course needs the new offering.
-      return plan.some(item => normalizeText(item?.section) === normalizeText(entry.section));
+      // it; a different child means the course needs the new offering. Compare
+      // canonical AMIS identities so B1C/B-1C and TBA1/TBA-1L are equal.
+      const target = canonicalSectionKey(code, section, term);
+      return plan.some(item => canonicalSectionKey(code, item?.section, term) === target);
     }
-    return plan.some(item => sectionUnit(item?.section) === unit);
+    const unitKey = canonicalSectionKey(code, unit, term);
+    return plan.some(item =>
+      canonicalSectionKey(code, effectiveSectionUnit(code, item?.section, item?.type, term), term) === unitKey);
   }
 
   // A child can satisfy planContainsSection for its unit while the exact
@@ -1953,18 +2616,24 @@
   // after adding B2C the lecture B still needs a direct plan write.
   function exactPlanContains(entry) {
     const code = normalizeText(entry?.courseCode);
-    const section = normalizeText(entry?.section);
+    const term = activeTermKey().trim() || cache?.term || null;
+    const section = canonicalSectionKey(code, entry?.section, term);
     const type = normalizeText(entry?.type) || 'LEC';
     if (!code || !section) return false;
     return activePlanSections(null).some(item =>
       normalizeText(item?.courseCode) === code
-      && normalizeText(item?.section) === section
+      && canonicalSectionKey(code, item?.section, term) === section
       && (normalizeText(item?.type) || 'LEC') === type);
   }
 
   async function plannerRowFor(entry) {
     const code = normalizeText(entry.courseCode);
-    const wanted = squashed(entry.section);
+    const term = activeTermKey().trim() || cache?.term || null;
+    const entrySection = normalizeText(entry.section);
+    const entryTarget = roomTbaSectionTarget(code, entrySection, entry.type, term);
+    const wanted = squashed(entryTarget);
+    const entryUnit = effectiveSectionUnit(code, entrySection, entry.type, term);
+    const entryIsChild = entrySection !== entryUnit;
     const input = plannerSearchInput();
     if (!input) return { ok: false, reason: 'no-search-box' };
     typeSearch(input, code);
@@ -1998,7 +2667,8 @@
         await waitForMutation(() => item.querySelector('.section-row'), 1200);
       }
       const rows = [...(item.querySelectorAll?.('.section-row') || [])];
-      const rowName = node => squashed(node.querySelector('.section-row__name')?.textContent);
+      const rowText = node => normalizeText(node.querySelector('.section-row__name')?.textContent);
+      const rowName = node => squashed(rowText(node));
       const exact = wanted ? rows.find(node => rowName(node) === wanted) : null;
       // AMIS labs are separate rows ("AB3L") but the planner groups them under
       // the lecture ("AB"), so a parent-section prefix is the same offering.
@@ -2010,7 +2680,9 @@
         : null;
       // Clearing a lecture whose search card only lists lab rows: any child of
       // that unit removes the whole offering.
-      const childMatch = wanted ? rows.find(node => sectionUnit(rowName(node)) === wanted) : null;
+      const childMatch = wanted && !entryIsChild
+        ? rows.find(node => squashed(effectiveSectionUnit(code, rowText(node), '', term)) === squashed(entryUnit))
+        : null;
       const row = exact || parent || childMatch || (wanted ? null : rows[0]);
       if (!row) continue;
       sawRow = true;
@@ -2062,10 +2734,11 @@
   async function addAllListed(view, sections) {
     // One press per offering unit: the planner's toggle adds the lecture and
     // its lab/recit together.
+    const term = view?.slot?.dataset?.term || cache?.term || null;
     const units = new Map();
     const sectionNames = sectionNamesIn(sections);
     for (const section of sections) {
-      const key = unitKeyIn(sectionNames, section.courseCode, section.section, section.type);
+      const key = unitKeyIn(sectionNames, section.courseCode, section.section, section.type, term);
       const current = units.get(key);
       if (!current) {
         units.set(key, section);
@@ -2073,8 +2746,10 @@
       }
       // The planner's search shows the lab/recit row, not the parent lecture.
       // Target the child component; the lecture comes with it.
-      const isChild = normalizeText(section.section) !== sectionUnit(section.section);
-      const currentIsChild = normalizeText(current.section) !== sectionUnit(current.section);
+      const isChild = normalizeText(section.section)
+        !== effectiveSectionUnit(section.courseCode, section.section, section.type, term);
+      const currentIsChild = normalizeText(current.section)
+        !== effectiveSectionUnit(current.courseCode, current.section, current.type, term);
       if (isChild && !currentIsChild) units.set(key, section);
     }
     const targets = [...units.values()];
@@ -2154,7 +2829,7 @@
 
   // Clicking a curriculum pill randomly places a fitting section of that subject.
   async function addSubjectToPlan(view, code) {
-    if (applyLocked() || !view) return;
+    if (plannerLocked() || !view) return;
     const courseCode = baseTextCode(code);
     if (!courseCode || courseCode === 'GE' || courseCode === 'ELECTIVE'
       || /^FE(?:\s*\d+)?$/.test(courseCode) || /^MAJ(?:\s*\d+)?$/.test(courseCode)) {
@@ -2167,10 +2842,13 @@
       const picked = classes.length
         ? scheduleData.pickFittingSection(courseCode, classes, currentBusyMeetings(view), Math.random)
         : null;
-      const child = picked?.find(entry => normalizeText(entry.section) !== sectionUnit(entry.section)) || picked?.[0];
+      const term = view.slot?.dataset?.term || cache?.term || null;
+      const child = picked?.find(entry => normalizeText(entry.section)
+        !== effectiveSectionUnit(courseCode, entry.section, entry.type, term)) || picked?.[0];
       const result = await addPlannedSection({
         courseCode,
         section: child?.section || '',
+        type: child?.type || '',
         courseTitle: child?.courseTitle || '',
       });
       debugLog('pill add result', {
@@ -2517,7 +3195,7 @@
   // Asked before every generation: keep existing plans and add a tab, or replace
   // everything already in the current tab.
   function requestCreateSchedule(view, yearKey, { reveal = false } = {}) {
-    if (!view || applyLocked()) return;
+    if (!view || plannerLocked()) return;
     if (view.generating || view.preparing) return;
     if (!yearKey) {
       view.curriculumStatus.textContent = 'Choose a year/semester first.';
@@ -2586,10 +3264,12 @@
     backdrop.append(card);
     view.root.append(backdrop);
     view.createPrompt = backdrop;
+    syncPlannerBusyState();
 
     const cancel = () => {
       closeCreatePrompt(view);
       view.curriculumStatus.textContent = 'Schedule creation cancelled.';
+      syncPlannerBusyState();
     };
     let promptBusy = false;
     const lockPrompt = () => {
@@ -2661,7 +3341,7 @@
   // Create a Schedule: build from the AMIS section list, then press the
   // planner's own Add controls so the grid updates exactly like a normal add.
   async function createYearSchedule(view, yearKey, { planId = null, reveal = false } = {}) {
-    if (applyLocked() || !view || view.generating) return;
+    if (plannerLocked() || !view || view.generating) return;
     const selection = curriculumSelection(view, yearKey);
     if (!selection) {
       view.curriculumStatus.textContent = yearKey === CUSTOM_KEY
@@ -2671,6 +3351,7 @@
     }
     const { groups, entry } = selection;
     view.generating = true;
+    syncPlannerBusyState();
     lockPlannerTabs(true);
     view.curriculumStatus.textContent = reveal ? 'Summoning your schedule…' : 'Building a schedule…';
     markGenerating(true);
@@ -3358,7 +4039,7 @@
   }
 
   function showRevealModal(view, payload) {
-    if (!view || !payload) return;
+    if (!view || !payload || plannerLocked()) return;
     playRevealSound('clap');
     closeRevealModal(view);
     const backdrop = document.createElement('div');
@@ -3457,7 +4138,7 @@
   }
 
   function showPendingReveal(view) {
-    if (!view || view.revealModal) return;
+    if (!view || view.revealModal || plannerLocked()) return;
     const payload = readRevealSession();
     if (!payload) return;
     if (!payload.at || Date.now() - Number(payload.at) > 10 * 60 * 1000) {
@@ -3624,11 +4305,12 @@
   function renderGeneratedSchedule(view, label, sections) {
     if (!view?.generatedList) return;
     view.generatedList.replaceChildren();
+    const term = view?.slot?.dataset?.term || cache?.term || null;
     const merged = new Map();
     const sectionNames = sectionNamesIn(sections);
     for (const section of sections || []) {
       if (!section?.courseCode || !section?.section) continue;
-      const key = unitKeyIn(sectionNames, section.courseCode, section.section, section.type);
+      const key = unitKeyIn(sectionNames, section.courseCode, section.section, section.type, term);
       const member = { section: normalizeText(section.section), type: normalizeText(section.type) };
       const existing = merged.get(key);
       if (existing) {
@@ -3643,7 +4325,7 @@
       merged.set(key, {
         key,
         courseCode: normalizeText(section.courseCode),
-        section: sectionUnit(section.section),
+        section: effectiveSectionUnit(section.courseCode, section.section, section.type, term),
         members: [member],
         priority: scheduleData?.priorityOf?.(section.courseCode) ?? 1,
         schedules: section.schedule ? [section.schedule] : [],
@@ -3664,7 +4346,12 @@
       // Show the lab/recit section the planner will actually offer; the parent
       // lecture is not a search row when alternatives exist.
       const member = section.members.find(item => item.section !== section.section) || section.members[0];
-      const displaySection = member?.section || section.section;
+      const displaySection = roomTbaSectionName(
+        section.courseCode,
+        member?.section || section.section,
+        member?.type || '',
+        term,
+      );
       const row = document.createElement('div');
       row.className = 'curriculum-generated__row';
       const label = document.createElement('span');
@@ -3675,7 +4362,7 @@
       add.textContent = 'Add';
       add.title = `Press Add for ${section.courseCode} ${displaySection} in the planner`;
       add.addEventListener('click', async () => {
-        if (applyLocked() || view.generating || view.preparing) {
+        if (plannerLocked() || view.generating || view.preparing) {
           add.title = 'Wait for the current schedule to finish first';
           return;
         }
@@ -3756,8 +4443,8 @@
       view.customStatus.textContent = 'Search a subject code, then press Enter or Add. GradeSim picks the sections randomly.';
     }
     view.curriculumAllButton.disabled = true;
-    view.createScheduleButton.disabled = applyLocked() || !view.customSubjects.length;
-    if (view.topRevealButton) view.topRevealButton.disabled = applyLocked() || !view.customSubjects.length;
+    view.createScheduleButton.disabled = plannerLocked() || !view.customSubjects.length;
+    if (view.topRevealButton) view.topRevealButton.disabled = plannerLocked() || !view.customSubjects.length;
   }
 
   function resetCustomRows(view, focus = false) {
@@ -3786,6 +4473,7 @@
       remove.title = `Remove ${code}`;
       remove.setAttribute('aria-label', `Remove ${code}`);
       remove.addEventListener('click', () => {
+        if (plannerLocked()) return;
         view.customSubjects.splice(index, 1);
         writeCustomSubjects(view);
         resetCustomRows(view, true);
@@ -3822,6 +4510,7 @@
   }
 
   async function addCustomSubject(view, value) {
+    if (plannerLocked()) return;
     const code = baseTextCode(value);
     if (!code || view.customAdding) return;
     if (view.customSubjects.includes(code)) {
@@ -3837,6 +4526,7 @@
       return;
     }
     view.customAdding = true;
+    syncPlannerBusyState();
     if (view.customAddButton) view.customAddButton.disabled = true;
     if (view.customInput) view.customInput.disabled = true;
     try {
@@ -3912,7 +4602,7 @@
       view.curriculumCodes.append(chip);
     }
     view.curriculumAllButton.textContent = view.showAllSubjects ? 'Show Year Subjects' : 'Display All Subjects';
-    view.curriculumAllButton.disabled = !groups.length || applyLocked();
+    view.curriculumAllButton.disabled = !groups.length || plannerLocked();
   }
 
   function isTypingTarget(target) {
@@ -3924,7 +4614,27 @@
     return Boolean(editable);
   }
 
+  function blockPlannerInteraction(event) {
+    if (!loginRequired()) return;
+    event.preventDefault?.();
+    event.stopPropagation?.();
+    event.stopImmediatePropagation?.();
+    showLoginRequiredNotice();
+  }
+  document.addEventListener?.('click', blockPlannerInteraction, true);
+  document.addEventListener?.('submit', blockPlannerInteraction, true);
+  document.addEventListener?.('mousedown', blockPlannerInteraction, true);
+  document.addEventListener?.('pointerdown', blockPlannerInteraction, true);
+  document.addEventListener?.('touchstart', blockPlannerInteraction, true);
+
   document.addEventListener?.('keydown', event => {
+    if (loginRequired()) {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      event.stopImmediatePropagation?.();
+      showLoginRequiredNotice();
+      return;
+    }
     if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
     if (isTypingTarget(event.target)) return;
     const key = String(event.key || '').toLowerCase();
@@ -3983,6 +4693,29 @@
       loaded: history.loaded,
     });
   } catch { /* optional */ }
+
+  // Map Room TBA's dashed live aliases back to the real AMIS section names
+  // before Apply (ABE 52 B-1C -> B1C, FBS 240 TBA-1L -> TBA1). The planner
+  // itself keeps the dashed aliases so its grouping and refresh stay in sync.
+  function coursesForAmis(courses, term = null) {
+    const targetTerm = term || activeTermKey() || cache?.term || null;
+    const mapSection = (code, section) =>
+      roomTbaOriginalSectionName(code, section, '', targetTerm);
+    return (courses || []).map(course => {
+      if (!course || typeof course !== 'object') return course;
+      const code = course.courseCode;
+      return {
+        ...course,
+        lectureSection: course.lectureSection
+          ? mapSection(code, course.lectureSection)
+          : course.lectureSection,
+        childSection: course.childSection
+          ? mapSection(code, course.childSection)
+          : course.childSection,
+        sections: [...new Set((course.sections || []).map(section => mapSection(code, section)))],
+      };
+    });
+  }
 
   function groupPlannedSections(rawSections) {
     const byCourse = new Map();
@@ -4080,14 +4813,15 @@
 
   function plannerScheduleOfferings(courses, term) {
     const planned = new Set((courses || []).flatMap(course =>
-      (course.sections || []).map(section => `${normalizeText(course.courseCode)}|${normalizeText(section)}`)));
+      (course.sections || []).map(section =>
+        `${normalizeText(course.courseCode)}|${canonicalSectionKey(course.courseCode, section, term)}`)));
     const offerings = [];
     // The planner's own accepted time format. A comma-joined or short-form
     // string is ignored by the grid, so it must be ignored here too.
     const PLANNER_SCHEDULE = /^([MTWThFSa]+)\s+(\d{1,2}):(\d{2})\s*(AM|PM)\s*-\s*(\d{1,2}):(\d{2})\s*(AM|PM)$/i;
     const add = (code, section, type, record) => {
       const courseCode = normalizeText(code), sectionCode = normalizeText(section);
-      if (!planned.has(`${courseCode}|${sectionCode}`)) return false;
+      if (!planned.has(`${courseCode}|${canonicalSectionKey(courseCode, sectionCode, term)}`)) return false;
       const schedule = Array.isArray(record?.schedule) ? record.schedule : [];
       const dates = schedule.flatMap(value => {
         const text = String(value || '').trim();
@@ -4146,8 +4880,54 @@
     return { ok: true };
   }
 
+  let shownApplyNoticeKey = '';
+
+  function setShadowControlsLocked(view, locked) {
+    const root = view?.root;
+    if (!root?.querySelectorAll) return;
+    if (!view.lockedControls) view.lockedControls = new Map();
+    if (locked) {
+      for (const ctrl of root.querySelectorAll('button, input, select, textarea, a') || []) {
+        if (ctrl?.closest?.('[data-gradesim-unlock]') || ctrl?.hasAttribute?.('data-gradesim-unlock')) continue;
+        if (!view.lockedControls.has(ctrl)) {
+          view.lockedControls.set(ctrl, {
+            disabled: Boolean(ctrl.disabled),
+            ariaDisabled: ctrl.getAttribute?.('aria-disabled') ?? null,
+            pointerEvents: ctrl.style?.pointerEvents || '',
+          });
+        }
+        if ('disabled' in ctrl) ctrl.disabled = true;
+        ctrl.setAttribute?.('aria-disabled', 'true');
+        if (ctrl.style) ctrl.style.pointerEvents = 'none';
+      }
+    } else if (view.lockedControls.size) {
+      for (const [ctrl, prev] of view.lockedControls.entries()) {
+        if ('disabled' in ctrl) ctrl.disabled = prev.disabled;
+        if (prev.ariaDisabled === null) ctrl.removeAttribute?.('aria-disabled');
+        else ctrl.setAttribute?.('aria-disabled', prev.ariaDisabled);
+        if (ctrl.style) ctrl.style.pointerEvents = prev.pointerEvents;
+      }
+      view.lockedControls.clear();
+    }
+  }
+
+  function showApplyNoticeToast() {
+    const message = typeof applyNotice === 'string' ? applyNotice : applyNotice?.message || '';
+    if (!message || plannerLocked()) return;
+    // The AMIS dialog's parent content script shows apply notices at the top
+    // level. Showing the same storage notice inside the frame duplicates it.
+    const embedded = Boolean(globalThis.window?.parent && globalThis.window.parent !== globalThis.window);
+    if (embedded) return;
+    const key = `${applyNotice?.at || 0}|${message}|${Boolean(applyNotice?.error)}`;
+    if (shownApplyNoticeKey === key) return;
+    shownApplyNoticeKey = key;
+    plannerToast(message, applyNotice?.error ? 6000 : 4000, { error: Boolean(applyNotice?.error) });
+  }
+
   function syncLockState() {
-    const locked = applyLocked();
+    const applying = applyLocked();
+    const loginBlocked = loginRequired();
+    const locked = applying || loginBlocked;
     if (locked) {
       for (const ctrl of document.querySelectorAll?.('button, input, select, textarea, a') || []) {
         if (!disabledHostControls.has(ctrl)) {
@@ -4172,18 +4952,17 @@
     }
 
     for (const view of connectViews) {
+      setShadowControlsLocked(view, locked);
       view.button.disabled = locked || view.refreshing;
       view.applyButton.disabled = locked;
       view.cancelButton.disabled = locked;
       view.confirmButton.disabled = locked;
-      view.lockOverlay.hidden = !locked;
-      view.lockOverlay.setAttribute('aria-hidden', locked ? 'false' : 'true');
-      const noticeText = !locked
-        ? (typeof applyNotice === 'string' ? applyNotice : applyNotice?.message || '')
-        : '';
-      if (view.applyNotice.textContent !== noticeText) view.applyNotice.textContent = noticeText;
-      view.applyNotice.classList?.toggle?.('apply-notice--error', Boolean(!locked && applyNotice?.error));
-      view.applyNotice.hidden = !noticeText;
+      view.lockOverlay.hidden = !applying || loginBlocked;
+      view.lockOverlay.setAttribute('aria-hidden', !applying || loginBlocked ? 'true' : 'false');
+      // All transient messages go to the top-right toast, never an inline
+      // notice that lingers beside the Apply button.
+      view.applyNotice.textContent = '';
+      view.applyNotice.hidden = true;
       if (view.createScheduleButton) {
         // Curriculum generation is unavailable while an apply run owns AMIS.
         const hasGroups = Array.isArray(view.curriculumGroups) && view.curriculumGroups.length > 0;
@@ -4199,10 +4978,149 @@
         view.curriculumSelect.disabled = curriculumDisabled;
       }
     }
+    if (loginBlocked) showLoginRequiredNotice();
+    else showApplyNoticeToast();
     syncHistoryButtons();
+    syncPlannerBusyState();
+  }
+
+  // Publish the AMIS class list to Room TBA's own planner as live AMIS rows.
+  // Its planner uses these rows for search results, drag alternatives and
+  // refreshActivePlan, so the stale Room TBA class DB is never used for
+  // section names. The AMIS dialog sends the same payload from the parent
+  // side; standalone /planner tabs receive it here from the same window.
+  function sendLiveClassesToRoomTba(key, node, attempt = 0) {
+    const term = Number(cache?.term);
+    if (!Number.isFinite(term)) return;
+    const classes = typeof data?.roomTbaLiveRows === 'function'
+      ? data.roomTbaLiveRows(cache.classes, term)
+      : cache.classes;
+    livePostTries = attempt + 1;
+    try {
+      window.postMessage({ type: 'ROOM_TBA_LIVE_CLASSES', term, classes }, location.origin);
+    } catch { return; }
+    try {
+      livePostTimer = setTimeout(() => {
+        livePostTimer = null;
+        if (livePostKey !== key) return;
+        const current = document.querySelector?.('[data-amis-connect]');
+        if (!current) return;
+        if (current !== node) {
+          // The planner remounted after setLiveClasses -> the payload was
+          // accepted and Room TBA is now using the AMIS rows.
+          livePostNode = current;
+          livePostDoneKey = key;
+          return;
+        }
+        if (livePostTries >= 3) return;
+        sendLiveClassesToRoomTba(key, current, livePostTries);
+      }, 350 * (attempt + 1));
+    } catch { /* optional */ }
+  }
+
+  // Tell the AMIS parent when the embedded planner is busy (Create / Add /
+  // refresh). The parent defers a new live-class message until the work ends,
+  // avoiding a Room TBA planner remount under an active automation run.
+  function notifyParentPlannerBusy(busy) {
+    const embedded = Boolean(globalThis.window?.parent && globalThis.window.parent !== globalThis.window);
+    if (!embedded || sentParentBusy === busy) return;
+    sentParentBusy = busy;
+    try {
+      globalThis.window.parent.postMessage({ type: 'ROOM_TBA_PLANNER_BUSY', busy: Boolean(busy) }, AMIS_ORIGIN);
+    } catch { /* optional */ }
+  }
+
+  function plannerBusyNow() {
+    return plannerLocked()
+      || [...connectViews].some(item => item?.generating || item?.preparing
+        || item?.refreshing || item?.customAdding || item?.createPrompt);
+  }
+
+  function syncPlannerBusyState() {
+    const busy = plannerBusyNow();
+    if (!busy) queueLiveClassesPost();
+    notifyParentPlannerBusy(busy);
+  }
+
+  // Re-send the cached live rows without reloading the page. Room TBA remounts
+  // PlannerScreen and runs refreshActivePlan against the live overlay, which
+  // clears a transient stale flag left by its DB-only first mount.
+  function requestLiveClassesRefresh(reason = '') {
+    if (!Array.isArray(cache?.classes) || !cache.classes.length) return false;
+    const embedded = Boolean(globalThis.window?.parent && globalThis.window.parent !== globalThis.window);
+    const key = `${Number(cache?.term)}:${cache?.fetchedAt}:${cache?.classes?.length}`;
+    // Standalone /planner: if the first post is still being delivered, let it
+    // remount the planner instead of stacking a second remount on top of it.
+    if (!embedded && livePostTimer && livePostKey === key && livePostDoneKey !== key) return true;
+    const now = Date.now();
+    if (!liveRefreshWindowStart || now - liveRefreshWindowStart > 30000) {
+      liveRefreshWindowStart = now;
+      liveRefreshAttempts = 0;
+    }
+    if (liveRefreshAttempts >= 4) return false;
+    liveRefreshAttempts += 1;
+    debugLog('requesting live class refresh', { reason, attempt: liveRefreshAttempts });
+    if (embedded) {
+      try {
+        globalThis.window.parent.postMessage({ type: 'ROOM_TBA_REFRESH_LIVE_CLASSES' }, AMIS_ORIGIN);
+        return true;
+      } catch { return false; }
+    }
+    // Standalone /planner: Entry.svelte listens to the same window message.
+    livePostKey = '';
+    livePostDoneKey = '';
+    livePostNode = null;
+    livePostTries = 0;
+    if (livePostTimer) {
+      clearTimeout(livePostTimer);
+      livePostTimer = null;
+    }
+    queueLiveClassesPost();
+    return true;
+  }
+
+  function queueLiveClassesPost() {
+    if (!Array.isArray(cache?.classes) || !cache.classes.length) return;
+    // Inside the AMIS dialog the parent AMIS content script posts the same
+    // message into the frame with the right parent source/origin.
+    const embedded = Boolean(globalThis.window?.parent && globalThis.window.parent !== globalThis.window);
+    if (embedded) return;
+    const node = document.querySelector?.('[data-amis-connect]');
+    if (!node) return;
+    const term = Number(cache.term);
+    if (!Number.isFinite(term)) return;
+    const key = `${term}:${cache.fetchedAt}:${cache.classes.length}`;
+    if (key !== livePostKey) {
+      if (livePostTimer) clearTimeout(livePostTimer);
+      livePostTimer = null;
+      livePostKey = key;
+      livePostDoneKey = '';
+      livePostNode = node;
+      livePostTries = 0;
+      sendLiveClassesToRoomTba(key, node, 0);
+      return;
+    }
+    if (livePostDoneKey === key) return;
+    if (node !== livePostNode) {
+      // Remount after an accepted live payload; keep the acknowledgment so
+      // the same fetch does not trigger another remount loop.
+      livePostNode = node;
+      livePostDoneKey = key;
+    }
   }
 
   function render() {
+    const observedPlanRaw = readPlan();
+    if (observedPlanRaw !== lastObservedPlanRaw) {
+      lastObservedPlanRaw = observedPlanRaw;
+      pendingUnitReconcile = true;
+    }
+    const observedTermKey = activeTermKey().trim();
+    if (observedTermKey && observedTermKey !== lastObservedTermKey) {
+      lastObservedTermKey = observedTermKey;
+      pendingUnitReconcile = true;
+    }
+    pruneStaleViews();
     for (const slot of document.querySelectorAll('[data-amis-instructor]')) {
       let view = roots.get(slot);
       if (!view) {
@@ -4212,12 +5130,17 @@
         const text = document.createElement('span');
         root.append(text); slot.replaceChildren(host); view = text; roots.set(slot, view);
       }
-      const names = usable() && cache.names[data.key(slot.dataset.term, slot.dataset.course, slot.dataset.section, slot.dataset.type)];
+      const names = usable()
+        ? instructorNamesFor(slot.dataset.term, slot.dataset.course, slot.dataset.section, slot.dataset.type)
+        : undefined;
       const text = names?.length ? names.join(', ') : usable() ? 'No professor is available for this section.' : 'Refresh from AMIS to see the professor.';
       if (view.textContent !== text) view.textContent = text;
     }
     for (const slot of document.querySelectorAll('[data-amis-connect]')) {
       if (roots.has(slot)) continue;
+      // A freshly mounted PlannerScreen (first load or live-class remount) may
+      // expose the term only now; reconcile against it once the view exists.
+      pendingUnitReconcile = true;
       const root = slot.attachShadow({ mode: 'closed' }); roots.set(slot, root);
 
       const style = document.createElement('style');
@@ -4515,6 +5438,7 @@
       undoButton.addEventListener('click', () => { undoPlanner(); });
       redoButton.addEventListener('click', () => { redoPlanner(); });
       programSelect.addEventListener('change', () => {
+        if (plannerLocked()) return;
         const option = programSelect.selectedOptions?.[0];
         if (!option || !option.value) {
           view.programCode = '';
@@ -4542,6 +5466,7 @@
         curriculumAllButton.disabled = true;
       }
       curriculumSelect.addEventListener('change', () => {
+        if (plannerLocked()) return;
         view.curriculumYear = curriculumSelect.value;
         view.showAllSubjects = false;
         curriculumSelect.style.color = '#292524';
@@ -4556,10 +5481,12 @@
         syncLockState();
       });
       curriculumAllButton.addEventListener('click', () => {
+        if (plannerLocked()) return;
         view.showAllSubjects = !view.showAllSubjects;
         renderCurriculumCodes(view);
       });
       customClear.addEventListener('click', () => {
+        if (plannerLocked()) return;
         view.customSubjects = [];
         if (view.customInput) view.customInput.value = '';
         writeCustomSubjects(view);
@@ -4569,12 +5496,14 @@
         syncLockState();
       });
       const submitCustomSubject = () => {
+        if (plannerLocked()) return;
         addCustomSubject(view, view.customInput.value).catch(error => {
           view.customStatus.textContent = error?.message || 'Could not add that subject.';
         });
       };
       customAddButton.addEventListener('click', submitCustomSubject);
       customInput.addEventListener('keydown', event => {
+        if (plannerLocked()) return;
         if (event.key !== 'Enter') return;
         event.preventDefault();
         submitCustomSubject();
@@ -4589,12 +5518,13 @@
       setTimeout(() => showPendingReveal(view), 900);
 
       button.addEventListener('click', async () => {
-        if (applyLocked()) return;
+        if (plannerLocked()) return;
         const term = slot.dataset.term;
         const hasCache = classesForTerm(term).length > 0;
         const requestedAt = Date.now();
         let pendingRefresh = false;
         view.refreshing = true;
+        syncPlannerBusyState();
         button.disabled = true;
         if (view.createScheduleButton) view.createScheduleButton.disabled = true;
         syncHistoryButtons();
@@ -4619,15 +5549,16 @@
         finally {
           if (!pendingRefresh) stopClassRefreshOverlay();
           view.refreshing = false;
-          button.disabled = applyLocked();
+          button.disabled = plannerLocked();
           if (view.createScheduleButton) {
-            view.createScheduleButton.disabled = applyLocked() || view.generating || view.preparing || !view.programCode;
+            view.createScheduleButton.disabled = plannerLocked() || view.generating || view.preparing || !view.programCode;
           }
           syncHistoryButtons();
+          syncPlannerBusyState();
         }
       });
 
-      applyButton.addEventListener('click', () => {        if (applyLocked()) return;
+      applyButton.addEventListener('click', () => {        if (plannerLocked()) return;
         const courses = extractPlannedCourses(slot.dataset?.term);
         if (!courses.length) {
           warningBody.textContent = 'Add at least one scheduled course to your plan before applying it to AMIS.';
@@ -4682,16 +5613,17 @@
       });
 
       confirmButton.addEventListener('click', async () => {
-        if (applyLocked()) return;
+        if (plannerLocked()) return;
         confirmModal.hidden = true;
         confirmModal.setAttribute('data-open', 'false');
-        const courses = view.confirmedCourses || [];
+        const plannedCourses = view.confirmedCourses || [];
         view.confirmedCourses = null;
-        if (!courses.length) {
+        if (!plannedCourses.length) {
           status.textContent = 'Add at least one scheduled course to your plan before applying it to AMIS.';
           return;
         }
         const term = Number(slot.dataset?.term) || Number(cache?.term) || null;
+        const courses = coursesForAmis(plannedCourses, term);
         const payload = {
           active: true,
           status: 'applying',
@@ -4715,6 +5647,7 @@
               applyNotice = { message: error, error: true, at: Date.now() };
               await chrome.storage.local.set?.({ amisApplySchedule: applyState, amisApplyNotice: applyNotice });
               status.textContent = error;
+              syncLockState();
             }
           } catch {
             const error = 'Could not reach the GradeSim extension background. Your planner schedule is unchanged.';
@@ -4722,22 +5655,20 @@
             applyNotice = { message: error, error: true, at: Date.now() };
             await chrome.storage.local.set?.({ amisApplySchedule: applyState, amisApplyNotice: applyNotice });
             status.textContent = error;
+            syncLockState();
           }
         }
       });
 
       syncLockState();
     }
-    // Do not hand a fresh class list to Room TBA while it is generating or
-    // applying: its live overlay can re-render the grid under the automation.
-    const plannerBusy = applyLocked() || [...connectViews].some(item => item.generating || item.preparing);
-    if (!plannerBusy && usable() && cache.classes && posted !== cache.fetchedAt && document.querySelector('[data-amis-connect]')) {
-      posted = cache.fetchedAt;
-      window.postMessage({ type: 'ROOM_TBA_LIVE_CLASSES', term: Number(cache.term), classes: cache.classes }, location.origin);
-    }
-    if (pendingUnitReconcile && !plannerBusy) {
+    // Do not hand a fresh class list to Room TBA while it is generating,
+    // refreshing or applying: its live overlay can re-render the grid under
+    // the automation.
+    syncPlannerBusyState();
+    if (pendingUnitReconcile && !plannerBusyNow()) {
       pendingUnitReconcile = false;
-      void ensureActivePlanUnits();
+      void ensureActivePlanUnits().catch(() => { /* reconcile is best effort */ });
     }
     document.documentElement.dataset.gradesimConnected = 'true';
     // Re-attach the curriculum picker if the planner re-rendered the sidebar.
@@ -4751,6 +5682,8 @@
       hideOriginalBrowseButtons();
       hideSiteCourseChips(curriculumHost);
     }
+    enhanceRoomTbaGhostLanes();
+    syncLockState();
     recordPlannerChange();
   }
   const schedule = () => {
@@ -4760,18 +5693,23 @@
   };
   // One read for every startup key, including the class cache. Reading
   // amisInstructors twice copied several megabytes twice on every planner load.
-  cacheReady = chrome.storage.local.get(['amisInstructors', 'amisClassRefresh', 'amisApplySchedule', 'amisApplyNotice', 'amisApplyHeartbeat']).then(value => {
+  cacheReady = chrome.storage.local.get(['amisInstructors', 'amisClassRefresh', 'amisApplySchedule', 'amisApplyNotice', 'amisApplyHeartbeat', AUTH_STORAGE_KEY]).then(value => {
     cache = value?.amisInstructors;
     classRefreshState = value?.amisClassRefresh || null;
     applyState = value?.amisApplySchedule || null;
     applyNotice = value?.amisApplyNotice || null;
+    amisAuthState = value?.[AUTH_STORAGE_KEY] || null;
+    loginNoticeShown = false;
     lastApplyHeartbeat = Number(value?.amisApplyHeartbeat) || 0;
+    cacheLoaded = true;
+    pendingUnitReconcile = true;
     schedule();
-  }).catch(() => { /* optional */ });
+  }).catch(() => { cacheLoaded = true; pendingUnitReconcile = true; schedule(); /* optional */ });
 
   chrome.storage.onChanged.addListener(changes => {
     if (changes.amisInstructors) {
       cache = changes.amisInstructors.newValue;
+      pendingUnitReconcile = true;
       for (const view of connectViews) {
         if (view.curriculumYear === CUSTOM_KEY) renderCustomSchedule(view);
       }
@@ -4811,10 +5749,15 @@
         if (showRefreshState(statusEl, requestedAt)) refreshStatuses.delete(statusEl);
       }
     }
+    if (changes[AUTH_STORAGE_KEY]) {
+      amisAuthState = changes[AUTH_STORAGE_KEY].newValue || null;
+      loginNoticeShown = false;
+    }
     if (changes.amisApplySchedule) applyState = changes.amisApplySchedule.newValue || null;
     if (changes.amisApplyNotice) applyNotice = changes.amisApplyNotice.newValue || null;
     if (changes.amisApplyHeartbeat) lastApplyHeartbeat = Number(changes.amisApplyHeartbeat.newValue) || 0;
-    if (changes.amisInstructors || changes.amisApplySchedule || changes.amisApplyNotice || changes.amisApplyHeartbeat) {
+    if (changes.amisInstructors || changes.amisApplySchedule || changes.amisApplyNotice
+      || changes.amisApplyHeartbeat || changes[AUTH_STORAGE_KEY]) {
       syncLockState();
       schedule();
     }

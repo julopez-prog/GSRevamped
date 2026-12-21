@@ -88,6 +88,257 @@ not readable by the background worker or the Room TBA origin. `chrome.storage`
 is the extension-wide cache; `amisClassMeta` is the small pointer that makes
 load-time checks cheap.
 
+## Dotted `.1` laboratories and drag robustness
+
+AMIS encodes some paired lecture/lab courses as separate course codes with a
+`.1` suffix (for example `CHEM 18` lecture and `CHEM 18.1` laboratory, plus
+`ENSC 10`/`10.1`, `PHYS 51`/`51.1`, `BIO 11`/`11.1`). Two issues affected those
+labs in Room TBA's planner:
+
+- **Duplicate rows from prefix queries.** `/api/classes?course_code=` is a
+  prefix filter, so fetching alternatives for `CHEM 18` also returns all
+  `CHEM 18.1`, `CHEM 180`, `CHEM 181`, etc. rows; a plan containing both
+  `CHEM 18` and `CHEM 18.1` fetched `CHEM 18.1` twice and concatenated the
+  rows. `PlannerScreen` now filters each fetch result to its exact requested
+  course code and dedupes rows by `termId::courseCode::section::type`;
+  `groupClassesByOffering` also merges duplicate course/section/type rows so
+  `alternativeOfferings`, `findSchedules`, class search, and drag ghosts stay
+  unique. `PlannerGrid` dedupes ghost target slots and uses a collision-proof
+  key including section, start/end time and index, which removes the Svelte
+  `each_key_duplicate` crash that made `.1` lab drags do nothing.
+- **Numeric-only lab section names.** Sections such as `10L`..`16L` belong to
+  a lab-only course code (`CHEM 18.1`); they must not be parsed as children of
+  lecture section `1` by the compact `^(.+)\d+[A-Z]+$`/`\dL` patterns. The
+  section-parent rules in Room TBA (`parentLectureSection`,
+  `parentCandidatesOf`) and GradeSim (`sectionUnit`, `parentCandidatesOf`,
+  Room TBA alias mirror) now require a leading letter before digits, so `1L`,
+  `9L`, `10L`..`16L` stay standalone while `ST11L`, `CD11C`, `UV11R`, `B2C`
+  keep their existing parent behavior. Course-code parsing for search
+  suggestions and AMIS DOM/enrollment identity now also accepts dotted
+  numbers like `CHEM 18.1` and `ENSC 10.1`.
+
+For the Snipping Tool/focus-loss drag bug, `PlannerGrid` keeps its primary
+block pointer handlers but adds window-level `pointermove`/`pointerup`/
+`pointercancel` fallbacks while a drag is active; releasing over a dashed ghost
+still commits the section swap even if pointer capture was lost. `blur`,
+`visibilitychange` (hidden), `pagehide`, and `Escape` cancel the drag and clear
+the dashed ghosts, and cancellation does not leave the post-drag click guard
+set (so the next tap selects normally). The pending/long-press touch state is
+also cancelled on those focus/visibility events.
+
+GradeSim also repairs older deployed Room TBA builds (those without
+`data-room-tba-plan-sync="1"`) without intercepting drags or patching the
+timetable DOM. A document-start main-world content script (`room-tba-page.js`,
+`world: "MAIN"`) wraps `Array.prototype.flatMap` for the planner's combined
+`Promise.all` per-course fetch result shape (`{ code, ok, rows }[]`) and dedupes
+rows by `termId::courseCode::section::type`. That is the same combined result
+`PlannerScreen` groups into `courseRows`; deduping before grouping removes the
+duplicate section rows created when both `CHEM 32` and `CHEM 32.1` are in the
+plan (the DB prefix query and live overlay both return the longer code's rows),
+so Room TBA's own native Svelte drag can start and drop without
+`each_key_duplicate`. Because the page's real planner store updates, the grid
+overlap lanes, conflict outlines, conflict list, sidebar cards and persisted
+localStorage stay in sync in the drop frame ? no iframe reload and no DOM-only
+swap that leaves half the timetable stale. The same document-start bridge
+resolves Room TBA's loaded planner chunk (via `performance` resource URLs) and
+finds the exported `plannerStore` singleton whose Svelte `$state` fields expose
+`plans`/`activePlanIdByTerm` setters; on `gradesim:planner-plan` it writes the
+saved plan into those fields, calls the store's `persist()` path for
+localStorage/account sync and bumps a sync-tick attribute so the content script
+can confirm the in-place hydration. While a block drag is active or in
+its short post-drop cooldown, the content script posts
+`ROOM_TBA_LOCAL_SWAP_ACTIVITY` to the AMIS dialog parent; the parent suppresses
+its red-grid `Loading classes, please wait...` overlay for that window even if
+a background frame load races in.
+
+Deployed Room TBA's ghost renderer only splits alternatives sharing the exact
+same start/end slot, so overlapping alternatives with different lengths (for
+example `CHEM 32.1` Thursday `7L` 7?1, `12L` 10?4 and `8L` 1?7) stacked
+full-width and hid the lower boxes from `elementFromPoint`. The content script
+re-lanes every active `.planner-ghost` by its actual top/height interval during
+`render()`, keeping `[data-ghost]` nodes and the page's own hover/drop handlers
+intact. The extension skips this on plan-sync builds because those precompute
+their own drop rects and already lay out overlapping alternatives in lanes in
+`PlannerGrid`. Deployed Room TBA's drag cleanup only listens on the block, so a
+Snipping Tool/focus-loss or hidden-visibility interruption would leave its
+drag state, ghosts or touch long-press timer armed; the content script's block
+pointer listener tracks the pressed label and dispatches a synthetic
+`pointercancel` to it on `blur`, `pagehide`, or hidden `visibilitychange`, which
+runs Room TBA's own cleanup without touching the plan.
+
+## Planner warm-up (abstraction)
+
+The planner dialog is prewarmed when the AMIS content script detects a
+logged-in AMIS page, not when the user clicks **Open planner**. The content
+script reads `enlisted`, `selectedProgram` and `amisPlannerTab`
+(`chrome.storage.local`), resolves the active term from AMIS's
+`/scheduled-features/student_enlistment?role=student` endpoint, and mounts the
+last-used tab's iframe (`Course planner` or `Class schedule`) inside a closed
+`<dialog>` in the shadow root. The iframe boots, runs its READY handshake and
+(for Room TBA) receives `ROOM_TBA_LIVE_CLASSES` and imports the encoded AMIS
+plan while hidden. `warmPlannerDialog()` is idempotent and cached per session;
+only the saved active tab is prewarmed, and the inactive tab still mounts
+lazily on its first tab switch.
+
+Clicking **Open planner** calls `controller.show()`, which opens the existing
+dialog synchronously with `showModal()`, re-attaches the live-class sender,
+refreshes the status text and sends the cached live rows if Room TBA is active.
+No iframe is created, no enrollment bootstrap is repeated and no loading text
+paints. If the prewarm is still in flight when the user clicks, the click waits
+for that same warm promise and then reveals the dialog; a failed prewarm
+resets cleanly and retries on the next click. If the click happens while
+logged out, the normal session-ended logout path runs instead.
+
+The dialog stage carries a red-grid loading fallback
+(`data-gradesim-planner-loader`) over the iframe area, matching the class
+refresh overlay. It shows the exact message `Loading classes, please wait`, a
+live `⏱ 0.0s` stopwatch updated every 100 ms and an `AMIS tip:` line rotated
+every 2 seconds from the same AMIS guidance list. It is visible only while the
+dialog is open and the active tab is not ready: clicking **Open planner** before
+the prewarmed iframe sends `GRADESIM_PLANNER_READY` or `ROOM_TBA_PLANNER_READY`,
+switching to a lazily mounted tab that is still loading, or an iframe `load`
+event that resets readiness (including a planner frame reload) keeps the
+fallback up until the next READY message. The header tabs and Close button stay
+usable above the stage.
+
+`ROOM_TBA_PLANNER_READY` accepts a `liveInPlace: true` capability flag from the
+updated Room TBA build, which updates live rows through its reactive
+`liveVersion` prop without remounting `PlannerScreen`; the fallback clears as
+soon as READY arrives. Older deployed Room TBA builds omit that flag and
+remount on `ROOM_TBA_LIVE_CLASSES` with a short `PlannerScreen` transition;
+for those, the fallback stays over the stage through the live post and a short
+550 ms settle hold (also when a later live class post happens while the dialog
+is open), so the washed-out/blank transition is never shown. The hold timer is
+cleared on reload, READY with `liveInPlace`, dialog close and logout.
+
+If AMIS's background refresh writes `enlisted`, `selectedProgram` or
+`amisPlannerTab` after the prewarm started but before the first open, the
+controller updates its hidden Room TBA frame (reloading it in place with the
+new plan/term/program URL and clearing its readiness flags) or switches its
+hidden active tab, so the first visible paint matches a fresh click. Once the
+dialog has been opened, later storage changes do not disturb it, matching the
+existing kept-alive dialog behavior.
+
+Logging out calls `resetPlannerWarm()`, which increments a session generation,
+closes/removes the prewarmed dialog, removes its `window` message listener and
+clears the pending promises, so the login page never keeps hidden planner
+iframes. Logging back in (including switching AMIS accounts) destroys any old
+session dialog and creates a fresh one for the new session. The apply overlay
+and auth lock still disable the prewarmed dialog's controls while active.
+
+## Room TBA live AMIS reference list
+
+Room TBA's planner can overlay live AMIS classes sent by GradeSim. Its
+normalizer expects raw AMIS fields at the top level (`course_code`,
+`course_title`, `section`, `type`, `term_id`, `facility_id`, `class_dates`, and
+a `parent` with the same course fields). The compact `amisInstructors` cache
+stores the code under `course.course_code`, so posting cache rows directly
+caused Room TBA to reject every row and fall back to its own class database.
+That database was stale for some terms (for example BS Computer Science 3rd
+Year — 2nd Semester showed `CMSC 173` lecture/lab `F`/`F-1L` instead of the
+live AMIS `EF` sections), marked live AMIS sections as “Not offered this term”,
+and produced wrong dashed drag alternatives.
+
+`GradeSimAmis.roomTbaLiveRows()` adapts the compact rows into that raw shape
+(including embedded parent lectures) while keeping faculty data out. The AMIS
+dialog parent sends the adapted rows through `ROOM_TBA_LIVE_CLASSES`; standalone
+Room TBA `/planner` tabs send the same message from the content script and
+retry until the planner screen remounts after accepting the payload, then stop.
+Room TBA's course search, Add controls, drag alternatives and
+`refreshActivePlan` therefore use the AMIS sections and lecture/lab links
+instead of its stale DB. When a moved block leaves its lecture without a child,
+the content script also checks every undo snapshot so it restores the
+previously chosen AMIS lab (for example `EF-5L`), never defaulting to the first
+cached lab (`EF-1L`).
+
+Room TBA's deployed `parentLectureSection` only links hyphenated children
+(`EF-5L`, `B-1C`), compact labs ending in `L` (`AB1L`, `ST11L`), and compact
+recits ending in `R` (`AB1R`). A full scan of the current-term AMIS mirror
+(13,224 rows, 1,688 courses) found 44 conjoined child rows it left standalone:
+16 compact CPT rows (`ABE 52 B1C/B2C`, `ABE 62 D1C/D2C`, `ABE 77 AB1C/AB2C`,
+`ABSE 162 V1C`, `CE 133 CD1C/CD2C`, `FPPS 183 AB1C/CD11C/CD21C/GH1C/UV1C`,
+`ME 45 CD1C/CD2C`), 14 multi-digit-lecture recits (`DEVC 30`, `DEVC 50`,
+`DEVC 195`: `UV11R`, `UV12R`, `CD11R`, … under `UV1`/`CD1`), and 14 more
+numerically/named component rows: 7 `TBA1` labs under `TBA` (`FBS 240`,
+`FBS 242`, `VEPI 225`, `VMCB 227`, `VPAR 236`, `VPH 224`, `VPTH 223`),
+`VPHY 243`'s reversed `TBA` lab under `TBA1`, `CHEM 192 EF1L/EF2L` under
+`EF1/EF2`, `BMS 302 TBA` under `TBA1L`, `VEPI 226 TBA` under `TB`, and
+`VMED 311/312 TBAL` under `TBA` (including explicit AMIS `parent` links for
+any other unrelated-section naming). `GradeSimAmis.roomTbaSectionAliases()`
+gives exactly those children a live-only Room TBA section alias so its own
+grouping works without changing AMIS: `ABE 52 B1C -> B-1C`,
+`FPPS 183 CD11C -> CD1-1C`, `DEVC 30 UV11R -> UV1-1R`, `CHEM 192 EF1L ->
+EF1-1L`, `FBS 240 TBA1 -> TBA-1L`, `BMS 302 TBA -> TBA1L-1L`,
+`VEPI 226 TBA -> TB-1L`, `VMED 311 TBAL -> TBA-1L`, and `VPHY 243 TBA ->
+TBA1-1L`. Already hyphenated or compact-lab sections, standalone lab courses,
+lectures, and numeric lecture echoes are never renamed. AMIS remains
+authoritative for existence, title, section, type, time and room; the live row
+still carries the real parent link and embedded parent lecture.
+
+Room TBA's `PlannerGrid` builds drag alternatives with `groupClassesByOffering`
+and skips each lecture row as a ghost whenever its offering also has a
+non-LEC lab/CPT/recit component (`hasDistinguishing`), because the lecture is
+already pre-inserted in the plan. When a conjoined child was not linked, its
+lecture survived as a separate lecture-only offering and showed up as an extra
+dashed ghost box over the planned lecture (`ABE 52` showed `B` alongside
+`B2C`). After the alias table was extended, a deep scan of every
+lecture/component relation in the current term found zero unlinked pairs: the
+Room TBA grouping simulation leaves no standalone lecture-only offering
+alongside a child offering for `ABE 52`, `CHEM 192`, `BMS 302`, `VEPI 226`,
+`VMED 311/312`, `FBS 240`, `VPHY 243`, `DEVC`, or the other alias classes, so
+only lab/CPT/recit dashed ghosts appear and the lecture stays fixed.
+
+The alias table also keeps an inverse original-section map. Plan writes,
+`migrateActivePlanAliases()`, unit reconciliation, the generated schedule
+labels and instructor lookups use canonical AMIS identities, while
+`coursesForAmis()` maps plan aliases back to the real AMIS section names right
+before **Apply to AMIS** (for example `B-2C -> B2C`, `TBA-1L -> TBA1`). Plans
+imported from AMIS enrollment refs or saved before this update that contain the
+undashed child are migrated in place (including clearing a stale flag and
+restoring the cached AMIS time) and the planner reloads once. If Room TBA's
+DB-only first mount marks an **already-aliased** child stale before the live
+overlay arrives, the reconcile clears that transient flag in place and asks the
+AMIS parent (or standalone `Entry.svelte`) to re-send the live rows via
+`ROOM_TBA_REFRESH_LIVE_CLASSES` instead of reloading; reloading used to reset
+the live overlay, make the next mount stale again, and loop forever. A
+session-scoped reload guard also suppresses an automatic reconcile/migration
+reload for the same resulting plan twice in a row. Whenever Room TBA's frame
+reloads, the AMIS dialog's next `ROOM_TBA_PLANNER_READY` resets the live-post
+dedupe and re-sends the cached rows, because the frame's Room TBA module state
+was reset as well. Room TBA's metadata-only `refreshActivePlan` writes
+(schedule/room/title/stale changes with the same section identities) are
+ignored by undo history, so they cannot create phantom undo steps or repeated
+`Schedule updated` toasts.
+
+To avoid **micro-refreshes** at the source, Room TBA's own AMIS database rows
+are now merged onto the same dashed/synthetic section aliases as the live
+overlay: `applyRoomTbaSectionAliases()` runs during AMIS imports, migration
+`0066_merge_amis_section_aliases.sql` backfills existing `classes` and matching
+`final_exams` rows and bumps their sync keys, and live-row normalization applies
+the mapping idempotently. Room TBA also no longer remounts `PlannerScreen` when
+a live payload arrives — `AmisPlanner`/`Entry` pass a reactive `liveVersion`
+prop and `PlannerScreen` refetches in place with a sequence guard that discards
+an older DB-only fetch, so ABE 52's lecture+CPT and every other conjoined family
+render grouped on the very first paint with no fade/flash. Old saved plans and
+`?plan=` refs still carrying raw AMIS names (`B2C`, `UV11R`, `EF1L`, `TBA1`) are
+canonicalized against the course's lecture rows instead of becoming stale. When
+Room TBA advertises `data-room-tba-plan-sync="1"`, the content script pushes
+plan repairs to it through the `gradesim:planner-plan` event so migrations,
+reconciles, Undo/Redo and fallback writes hydrate in place. Older deployed
+builds do not listen for that event, so the page-world bridge resolves their
+exported `plannerStore` and performs the same in-place state write; only if
+that bridge cannot be resolved does the content script fall back to a bounded
+reload (with the loader guard active). Older Room TBA builds still remount on live
+payloads; the content script consequently keeps `pruneStaleViews()` to drop
+detached views, remove their old curriculum bars/overlays, clear the stale
+`#gradesim-curriculum-host` and restore the selected programme and year (or
+custom schedule) from session storage on the replacement view. While the
+embedded planner is generating, refreshing, adding a custom subject or showing
+its create prompt, the content script notifies the AMIS parent
+(`ROOM_TBA_PLANNER_BUSY`); the parent defers a new `ROOM_TBA_LIVE_CLASSES`
+message until the work is idle instead of updating under an active automation
+run.
+
 ## Program default
 
 The programme chosen in the planner belongs to the AMIS tab while it is open.
@@ -97,6 +348,20 @@ The background stores the current value per AMIS tab in
 does not promote anything. A new AMIS tab reads `selectedProgram` from the URL
 and restores it in the planner selector, so a temporary switch in one tab does
 not change every other tab until that tab is actually closed.
+
+The curriculum year/semester picker restores `YEAR_SESSION_KEY` on the first
+bind as well as after an automatic reload, and when the session has no explicit
+choice it matches the stored `plannerGeneratedSchedule` label to the
+curriculum groups. This prevents the first open from showing the first group
+(`1st Year — 1st Sem`) while a saved generated list belongs to another year.
+When Room TBA remounts its planner screen, `pruneStaleViews()` flags the next
+bind and `bindProgramSelect()` seeds the mirrored programme dropdown
+immediately from cached native options (or bundled `UPLB_PROGRAMS` when the
+native list has not loaded yet), restores the chosen programme and remembered
+year, and rebuilds the curriculum chips before the native async program select
+appears. Once Room TBA's native select arrives, the mirror syncs its options
+and value without resetting the year, so reopening/remounting never displays
+the first-year default, blank dropdowns, then the correct year in sequence.
 
 ## Labs, recits and TBA
 
@@ -130,22 +395,26 @@ the schedule engine and Apply validation all use the same
 `GradeSimAmis.sectionUnit`; the planner previously had its own copy that did
 not recognise `B2C`, which is why the fix could still miss in the grid.
 
-Room TBA's own Add recognises `A-1L` but not a CPT name such as `B2C`, so it
-can record only the CPT. GradeSim checks for the exact lecture after the Add
-pass; when it is missing, it writes the full offering (lecture + CPT) into the
-plan and reloads once. The generated row's manual **Add** uses the same check.
+With the live aliases above, Room TBA's own Add, Remove, Refresh and drag code
+now sees `ABE 52 B-1C`/`B-2C` and keeps the lecture paired just like `CMSC 173
+EF-5L`. GradeSim still checks for the exact lecture after the Add pass as a
+fallback; when it is missing (for example a stale Room TBA DB row or a fetched
+override that dropped parent metadata), it writes the full offering (lecture +
+CPT) into the plan and reloads once. The generated row's manual **Add** uses the
+same check.
 
-Room TBA's drag also replaces the whole course with the dragged offering rows.
-Because its parent rule does not recognise `B2C`, dragging the lecture can drop
-the CPT, and dragging the CPT can drop the lecture. After a pointer drop,
-GradeSim compares the plan with the AMIS cache and reconciles only the affected
-units: a missing lecture is added, a missing child is restored (the previous
-child first, otherwise the first AMIS alternative), and extra child
-alternatives are removed. The plan is never rebuilt from scratch. Room TBA's
-Svelte store does not listen to storage events, so a changed reconcile writes
-the plan and reloads the planner frame once to hydrate it. The same reconcile
-runs after a class refresh, so AMIS's `parent` links win over Room TBA's
-grouping.
+Room TBA's drag replaces the whole course with the dragged offering rows. After
+a pointer drop or any observed plan change, GradeSim compares the plan with the
+AMIS cache and reconciles only the affected units: a missing lecture is added,
+a missing child is restored (the previous child first, otherwise the first AMIS
+alternative), and extra child alternatives are removed. The plan is never
+rebuilt from scratch. The same reconcile runs after a class refresh and when a
+plan first appears or reloads, so AMIS's `parent` links win over Room TBA's
+grouping. Room TBA's Svelte store does not listen to storage events, so a
+changed reconcile/migration writes the plan and reloads the planner frame once
+to hydrate it. Only identity changes reload: transient stale flags and metadata
+refreshes are repaired in place and synced through the live overlay, and the
+session reload guard bounds automatic reloads against mount races.
 
 ## Free and major electives
 
@@ -263,8 +532,36 @@ course codes may contain periods (`ENSC 10.1`, `BA 114.2`); the Apply payload
 validator accepts them instead of rejecting the whole plan.
 
 The **New schedule application done.** notice is click-through, sits below the
-AMIS header, and fades after 6 seconds (12 seconds for an error), so it cannot
+AMIS header, and fades after 6 seconds (8 seconds for an error), so it cannot
 block the account menu.
+
+## Login, logout and the apply lock
+
+The AMIS content script writes `amisAuthState` to `chrome.storage.local`
+(`{ loggedIn, checkedAt, reason }`). Logout is detected when the AMIS token
+disappears, when an AMIS API request returns 401/403, or when the AMIS login
+screen (`Login with UPmail`) is visible even with a stale token still in
+`localStorage`.
+
+While logged out:
+
+- the `Open planner` launcher is hidden and disabled, and an open planner dialog
+  is closed and its controls disabled;
+- Room TBA disables its host controls (including the planner's own controls)
+  and all shadow controls, and a capture-phase click/submit/keydown guard stops
+  shortcuts and synthetic activation;
+- the red toast **`Log in first before using the planner`** appears in the
+  top-right corner and fades out. All planner messages and apply notices use the
+  same top-right fading toast; the old bottom-left toast and inline apply notice
+  are gone.
+
+**Apply to AMIS** verifies the AMIS tab's token before it stores an active apply
+lock or navigates to `/student/enrollment`. Resuming on an AMIS page also checks
+auth and the login screen before drawing the wait overlay. If the session ends
+mid-apply, the run stops, the overlay and heartbeat are removed, and the saved
+apply state becomes a failed non-active record with the login message. This
+prevents the wait overlay from sitting over the AMIS login button for 90 seconds
+when an expired session redirects an apply to the login page.
 
 ## Schedule repair
 
@@ -357,16 +654,25 @@ section data has not arrived yet, the row says so instead of placing anything.
 Create a Schedule is one history entry. While the tab is cleared, sections are
 pressed and conflicts are repaired, history recording is suspended. The final
 plan is committed once: **Undo** removes the whole generated schedule, **Redo**
-restores it. A single subject click still records its own entry. History writes
-are queued and awaited before a planner reload, so the entry survives the
-navigation. Undo/Redo are disabled while a generation, preparation or apply is
-running.
+restores it. A single subject click still records its own entry. Undo/Redo are
+disabled while a generation, preparation or apply is running.
 
-Room TBA's Svelte store does not listen to `storage` events, so writing a
-restored snapshot to `localStorage` alone does not repaint the grid. Undo/Redo
-therefore write the snapshot, persist the history, and reload the planner frame
-once to hydrate it. The same one-time reload is used after a drag/refresh unit
-reconcile.
+Room TBA's deployed Svelte store does not listen to `storage` events, so writing
+a restored snapshot to `localStorage` alone does not repaint the grid. Undo/Redo
+now apply the snapshot to the live store synchronously before awaiting the
+async history write: updated Room TBA builds hydrate through the
+`gradesim:planner-plan` event, and deployed builds use the page-world bridge's
+resolved `plannerStore` (`plans` / `activePlanIdByTerm` state assignment +
+`persist()`), confirmed by a sync-tick attribute. The grid, overlap lanes,
+conflict list and sidebar cards repaint on the next frame (~4-8 ms measured),
+with no iframe reload, no red-grid loading overlay, and no stale store left for
+subsequent drags/removes; history writes remain queued and synchronous
+`localStorage` snapshots keep multi-step/rapid Undo/Redo and post-reload redo
+chains intact. Only if no in-place bridge is available does a guarded fallback
+reload run, with `ROOM_TBA_LOCAL_SWAP_ACTIVITY` cooldown suppressing the
+parent's `Loading classes, please wait...` grid across it. The same one-time
+reload fallback applies to drag/refresh unit reconciles when the store bridge is
+unavailable.
 
 ## How a planned section reaches the grid
 

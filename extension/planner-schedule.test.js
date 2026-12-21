@@ -206,6 +206,85 @@ assert.strictEqual(planner.conflicts([
   { courseCode: 'FPPS 183', section: 'CD11C', meetings: sameSlot },
   { courseCode: 'FPPS 183', section: 'CD21C', meetings: sameSlot },
 ]).length, 1, 'two different CPT alternatives are different units');
+
+// 2b4b. Compact CPT names also group from the section-name fallback when AMIS
+// omits `parent`, and DEVC 30's UV11R recit belongs to UV1 (not UV).
+const compactCptRows = [
+  row('ABE 52', 'B', '9:00 AM', '10:00 AM', 'W'),
+  row('ABE 52', 'B1C', '1:00 PM', '4:00 PM', 'T', 'CPT'),
+  row('ABE 52', 'B2C', '1:00 PM', '4:00 PM', 'TH', 'CPT'),
+];
+const compactCptChoices = planner.sectionChoices(compactCptRows);
+assert.deepStrictEqual(plain(compactCptChoices.map(choice => choice.section)), ['B1C', 'B2C']);
+assert.deepStrictEqual(plain(compactCptChoices.map(choice => choice.entries.map(entry => entry.section))),
+  [['B', 'B1C'], ['B', 'B2C']], 'compact CPT children still carry their lecture without parent metadata');
+const devcRecitRows = [
+  row('DEVC 30', 'UV1', '11:00 AM', '12:00 PM', 'TTh'),
+  row('DEVC 30', 'UV11R', '12:00 PM', '1:00 PM', 'T', 'RCT'),
+  row('DEVC 30', 'UV12R', '12:00 PM', '1:00 PM', 'TH', 'RCT'),
+  row('DEVC 30', 'UV2', '11:00 AM', '12:00 PM', 'TTh'),
+  row('DEVC 30', 'UV21R', '12:00 PM', '1:00 PM', 'T', 'RCT'),
+];
+const devcChoices = planner.sectionChoices(devcRecitRows);
+assert.deepStrictEqual(plain(devcChoices.map(choice => choice.section)), ['UV11R', 'UV12R', 'UV21R']);
+assert.deepStrictEqual(plain(devcChoices.map(choice => choice.entries[0].section)),
+  ['UV1', 'UV1', 'UV2'], 'UV11R belongs to UV1, not to a missing UV lecture');
+assert.deepStrictEqual(plain(planner.conflicts([
+  { courseCode: 'DEVC 30', section: 'UV1', meetings: sameSlot },
+  { courseCode: 'DEVC 30', section: 'UV11R', meetings: sameSlot },
+])), [], 'UV11R and UV1 are one unit');
+const tbaLabRows = [
+  row('FBS 240', 'TBA', '8:00 AM', '9:00 AM', 'M'),
+  { ...row('FBS 240', 'TBA1', '1:00 PM', '4:00 PM', 'T', 'LAB'),
+    parent: { section: 'TBA', type: 'LEC', term_id: 1262 } },
+];
+const tbaLabChoices = planner.sectionChoices(tbaLabRows);
+assert.deepStrictEqual(plain(tbaLabChoices.map(choice => choice.section)), ['TBA1'],
+  'a TBA1 lab offering groups under its TBA lecture when parent metadata is present');
+assert.deepStrictEqual(plain(tbaLabChoices[0].entries.map(entry => `${entry.section}:${entry.type}`)),
+  ['TBA:LEC', 'TBA1:LAB'], 'the TBA lecture comes with its TBA1 lab component');
+assert.deepStrictEqual(
+  plain(planner.sectionChoices(tbaLabRows.map(rowItem => ({ ...rowItem, parent: undefined }))).map(choice => choice.section)),
+  ['TBA1'],
+  'the TBA1 lab still groups by digits-only lecture prefix without parent metadata',
+);
+// 2b4c. Activity-letter labs (CHEM 192 EF1L under EF1), reversed placeholder
+// labs (BMS 302 TBA under TBA1L), and lecture+letter naming (VEPI 226 TBA
+// under TB) must also stay with their lecture without parent metadata.
+const chemLabRows = [
+  row('CHEM 192', 'EF1', '1:00 PM', '3:00 PM', 'M'),
+  row('CHEM 192', 'EF1L', '4:00 PM', '7:00 PM', 'M', 'LAB'),
+  row('CHEM 192', 'EF2', '2:00 PM', '4:00 PM', 'W'),
+  row('CHEM 192', 'EF2L', '4:00 PM', '7:00 PM', 'W', 'LAB'),
+];
+const chemLabChoices = planner.sectionChoices(chemLabRows);
+assert.deepStrictEqual(plain(chemLabChoices.map(choice => choice.section)), ['EF1L', 'EF2L'],
+  'EF1L and EF2L are child offerings, not standalone labs');
+assert.deepStrictEqual(plain(chemLabChoices.map(choice => choice.entries[0].section)), ['EF1', 'EF2'],
+  'EF1L belongs to lecture EF1 and EF2L belongs to EF2');
+assert.deepStrictEqual(plain(planner.conflicts([
+  { courseCode: 'CHEM 192', section: 'EF1', meetings: sameSlot },
+  { courseCode: 'CHEM 192', section: 'EF1L', meetings: sameSlot },
+])), [], 'EF1 and EF1L are one enrollment unit');
+const bmsRows = [
+  row('BMS 302', 'TBA1L', '8:00 AM', '9:00 AM', 'M'),
+  { ...row('BMS 302', 'TBA', '1:00 PM', '4:00 PM', 'T', 'LAB'),
+    parent: { section: 'TBA1L', type: 'LEC', term_id: 1262 } },
+];
+const bmsChoices = planner.sectionChoices(bmsRows);
+assert.deepStrictEqual(plain(bmsChoices.map(choice => choice.section)), ['TBA'],
+  'BMS 302 TBA lab groups under lecture TBA1L');
+assert.deepStrictEqual(plain(bmsChoices[0].entries.map(entry => `${entry.section}:${entry.type}`)),
+  ['TBA1L:LEC', 'TBA:LAB']);
+const vepiRows = [
+  row('VEPI 226', 'TB', '8:00 AM', '9:00 AM', 'M'),
+  { ...row('VEPI 226', 'TBA', '1:00 PM', '4:00 PM', 'T', 'LAB'),
+    parent: { section: 'TB', type: 'LEC', term_id: 1262 } },
+];
+const vepiChoices = planner.sectionChoices(vepiRows);
+assert.deepStrictEqual(plain(vepiChoices.map(choice => choice.section)), ['TBA'],
+  'VEPI 226 TBA lab groups under lecture TB');
+assert.deepStrictEqual(plain(vepiChoices[0].entries[0].section), 'TB');
 assert.strictEqual(planner.conflicts([
   { courseCode: 'STAT 135', section: 'WX', meetings: sameSlot },
   { courseCode: 'STAT 135', section: 'WX1R', meetings: sameSlot },
